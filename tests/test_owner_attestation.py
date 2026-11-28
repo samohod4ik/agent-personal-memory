@@ -27,9 +27,14 @@ class OwnerAttestationTests(TestCase):
             session_id='thr_test',store=self.store,policy=apm.CapturePolicy(True))
         self.assertIsNone(get_owner_attestation(self.actor,self.item['source_id'],self.item['version'],store=self.store))
     def test_wrong_hash_timestamp_or_other_actor_is_rejected(self):
-        for bad in ({**self.proof,'text_sha256':'0'*64},{**self.proof,'created_at_ms':self.proof['created_at_ms']+1000}):
+        for bad in ({**self.proof,'text_sha256':'0'*64},{**self.proof,'created_at_ms':self.proof['created_at_ms']+1000},
+                    {**self.proof,'preference_revoke':{'axis':'unknown'}}):
             self.assertFalse(attach_owner_attestation(self.actor,self.item['source_id'],self.item['version'],bad,store=self.store))
         self.assertFalse(attach_owner_attestation(apm.Actor('bb','other'),self.item['source_id'],self.item['version'],self.proof,store=self.store))
+    def test_host_bound_revocation_target_is_stored_with_source_version(self):
+        proof={**self.proof,'preference_revoke':{'axis':'reply_length'}}
+        self.assertTrue(attach_owner_attestation(self.actor,self.item['source_id'],self.item['version'],proof,store=self.store))
+        self.assertEqual(get_owner_attestation(self.actor,self.item['source_id'],self.item['version'],store=self.store),proof)
     def test_source_forget_destroys_attestation_and_key(self):
         self.assertTrue(attach_owner_attestation(self.actor,self.item['source_id'],self.item['version'],self.proof,store=self.store))
         self.store.erase_source(self.actor,self.item['source_id'])

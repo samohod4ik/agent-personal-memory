@@ -12,7 +12,7 @@ from .types import Actor
 
 
 def _valid_proof(proof, text, metadata, occurred_at, event_hash, tenant, store):
-    if not isinstance(proof, dict) or set(proof) - {'server_id','source_event_id','sequence','text_sha256','created_at_ms','task'}:
+    if not isinstance(proof, dict) or set(proof) - {'server_id','source_event_id','sequence','text_sha256','created_at_ms','task','preference_revoke'}:
         return False
     if (not all(isinstance(proof.get(k), str) and 0 < len(proof[k]) <= 256 for k in ('server_id','source_event_id'))
             or type(proof.get('sequence')) is not int or proof['sequence'] < 1
@@ -41,6 +41,9 @@ def _valid_proof(proof, text, metadata, occurred_at, event_hash, tenant, store):
         elif (not isinstance(task['answerEventId'], str) or not task['answerEventId'] or type(task['answerSequence']) is not int
               or not task['rootSequence'] < task['answerSequence'] < proof['sequence']):
             return False
+    revoke = proof.get('preference_revoke')
+    if revoke is not None and (not isinstance(revoke, dict) or set(revoke) != {'axis'} or revoke['axis'] not in ('reply_length', 'test_report')):
+        return False
     return len(encode(proof)) <= 8192
 
 
