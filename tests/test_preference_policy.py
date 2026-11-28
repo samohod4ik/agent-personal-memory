@@ -1,6 +1,6 @@
 from unittest import TestCase
 
-from agent_personal_memory.preference_policy import PreferenceEvidence, decide_preference, classify_preference_text, propose_preference_decision
+from agent_personal_memory.preference_policy import PreferenceEvidence, decide_preference, classify_preference_text, propose_preference_decision, evidence_from_verified_source
 
 
 def evidence(source, task, value, *, axis='reply_length', at=1, version=1, scope='global', kind='correction',
@@ -15,6 +15,17 @@ def evidence(source, task, value, *, axis='reply_length', at=1, version=1, scope
 
 
 class PreferencePolicyTests(TestCase):
+    def test_verified_source_converter_requires_task_or_bound_revoke(self):
+        proof={'server_id':'srv','source_event_id':'event','ingress_order':9}
+        self.assertIsNone(evidence_from_verified_source('s',1,'Пиши кратко',proof))
+        task={'rootEventId':'root','answerEventId':'answer','rootSequence':1,'answerSequence':2}
+        item=evidence_from_verified_source('s',1,'Пиши кратко',{**proof,'task':task})
+        self.assertEqual((item.axis,item.value,item.task,item.occurred_at),('reply_length','brief','srv:root',9))
+        self.assertIsNone(evidence_from_verified_source('s',1,'Это больше не моё предпочтение',proof))
+        item=evidence_from_verified_source('s',1,'Это больше не моё предпочтение',
+            {**proof,'preference_revoke':{'axis':'test_report'}})
+        self.assertEqual((item.axis,item.kind,item.target_bound),('test_report','revoke',True))
+
     def test_proposal_reports_the_trusted_order_of_last_decision_or_reset(self):
         votes=[evidence('a','a','brief',at=1),evidence('b','b','brief',at=2),
                evidence('r',None,None,at=3,kind='revoke',answer=None,association=False)]

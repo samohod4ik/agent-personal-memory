@@ -51,6 +51,35 @@ def classify_preference_text(source_text: str) -> tuple[str, str, str] | None:
     return matches[0] if len(matches) == 1 else None
 
 
+def evidence_from_verified_source(source: str, version: int, text: str, proof: dict) -> PreferenceEvidence | None:
+    """Build evidence from an already independently verified host receipt."""
+    if (not isinstance(source, str) or not source or type(version) is not int or version < 1
+            or not isinstance(text, str) or not isinstance(proof, dict)):
+        return None
+    server, event, order = proof.get('server_id'), proof.get('source_event_id'), proof.get('ingress_order')
+    if not isinstance(server, str) or not server or not isinstance(event, str) or not event or type(order) is not int or order < 1:
+        return None
+    classified = classify_preference_text(text)
+    if classified is None:
+        normalized = ' '.join(text.casefold().replace('ё', 'е').strip().rstrip('.!?').split())
+        revoke = proof.get('preference_revoke')
+        if (normalized not in {'это больше не мое предпочтение', 'this is no longer my preference'}
+                or not isinstance(revoke, dict) or set(revoke) != {'axis'} or revoke['axis'] not in _VALUES):
+            return None
+        axis, value, kind = revoke['axis'], None, 'revoke'
+    else:
+        axis, value, kind = classified
+    task = proof.get('task')
+    if kind == 'correction' and (not isinstance(task, dict) or not isinstance(task.get('rootEventId'), str)
+            or not task['rootEventId'] or not isinstance(task.get('answerEventId'), str) or not task['answerEventId']):
+        return None
+    return PreferenceEvidence(source=source, source_version=version, canonical_source=f'{server}:{event}',
+        task=f"{server}:{task['rootEventId']}" if isinstance(task, dict) and task.get('rootEventId') else None,
+        answer=task.get('answerEventId') if isinstance(task, dict) else None, axis=axis, value=value,
+        occurred_at=order, scope='global', kind=kind, owner_attested=True, task_attested=bool(task),
+        source_text=text, target_bound=kind == 'revoke')
+
+
 def _grounded_statement(item: PreferenceEvidence) -> bool:
     if not isinstance(item.source_text, str):
         return False
