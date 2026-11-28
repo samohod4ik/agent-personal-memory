@@ -1,6 +1,6 @@
 from unittest import TestCase
 
-from agent_personal_memory.preference_policy import PreferenceEvidence, decide_preference
+from agent_personal_memory.preference_policy import PreferenceEvidence, decide_preference, classify_preference_text
 
 
 def evidence(source, task, value, *, axis='reply_length', at=1, version=1, scope='global', kind='correction',
@@ -15,6 +15,13 @@ def evidence(source, task, value, *, axis='reply_length', at=1, version=1, scope
 
 
 class PreferencePolicyTests(TestCase):
+    def test_classifier_requires_an_exact_supported_global_statement(self):
+        self.assertEqual(classify_preference_text('Пиши кратко'), ('reply_length', 'brief', 'correction'))
+        self.assertEqual(classify_preference_text('Теперь всегда: Сначала причину'), ('test_report', 'reason', 'replace'))
+        for text in ('Пиши кратко только в этот раз', 'В этом проекте пиши кратко',
+                     'Не пиши кратко', 'Он сказал: «Пиши кратко»', 'это больше не моё предпочтение'):
+            self.assertIsNone(classify_preference_text(text))
+
     def test_two_independent_tasks_same_project_and_replays(self):
         for axis, one, two in [('reply_length','brief','detailed'),('test_report','command','reason')]:
             votes=[evidence('s1','task1',one,axis=axis), evidence('s1-copy','task1',one,axis=axis,canonical='s1'),

@@ -37,19 +37,27 @@ class PreferenceEvidence:
     project: str | None = None
 
 
+def classify_preference_text(source_text: str) -> tuple[str, str, str] | None:
+    if not isinstance(source_text, str):
+        return None
+    text = ' '.join(source_text.casefold().replace('ё', 'е').strip().rstrip('.!?').split())
+    kind = 'correction'
+    prefixes = ('теперь всегда: ', 'теперь всегда ', 'from now on always: ', 'from now on always ')
+    prefix = next((prefix for prefix in prefixes if text.startswith(prefix)), None)
+    if prefix is not None:
+        kind = 'replace'
+        text = text[len(prefix):]
+    matches = [(axis, value, kind) for (axis, value), phrases in _PHRASES.items() if text in phrases]
+    return matches[0] if len(matches) == 1 else None
+
+
 def _grounded_statement(item: PreferenceEvidence) -> bool:
     if not isinstance(item.source_text, str):
         return False
     text = ' '.join(item.source_text.casefold().replace('ё', 'е').strip().rstrip('.!?').split())
     if item.kind == 'revoke':
         return item.target_bound is True and text in {'это больше не мое предпочтение', 'this is no longer my preference'}
-    if item.kind == 'replace':
-        prefixes = ('теперь всегда: ', 'теперь всегда ', 'from now on always: ', 'from now on always ')
-        prefix = next((prefix for prefix in prefixes if text.startswith(prefix)), None)
-        if prefix is None:
-            return False
-        text = text[len(prefix):]
-    return text in _PHRASES.get((item.axis, item.value), frozenset())
+    return classify_preference_text(item.source_text) == (item.axis, item.value, item.kind)
 
 
 def decide_preference(axis: str, prior: str | None, evidence: list[PreferenceEvidence], *, prior_decided_at: int | None = None) -> str | None:
