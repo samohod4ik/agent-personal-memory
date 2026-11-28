@@ -60,7 +60,7 @@ def _grounded_statement(item: PreferenceEvidence) -> bool:
     return classify_preference_text(item.source_text) == (item.axis, item.value, item.kind)
 
 
-def decide_preference(axis: str, prior: str | None, evidence: list[PreferenceEvidence], *, prior_decided_at: int | None = None) -> str | None:
+def _decide_preference(axis: str, prior: str | None, evidence: list[PreferenceEvidence], *, prior_decided_at: int | None = None) -> tuple[str | None, int | None]:
     values = _VALUES.get(axis)
     if values is None or (prior is not None and prior not in values):
         raise ValueError('unsupported preference axis or prior')
@@ -78,14 +78,18 @@ def decide_preference(axis: str, prior: str | None, evidence: list[PreferenceEvi
                  (item.kind == 'replace' and item.value in values) or (item.kind == 'revoke' and item.value is None))]
     accepted.sort(key=lambda item: item.occurred_at)
     active = prior
+    last_reset = None
     pending: dict[str, str | None] = {}
-    for _, grouped in groupby(accepted, key=lambda item: item.occurred_at):
+    counts = dict.fromkeys(values, 0)
+    for order, grouped in groupby(accepted, key=lambda item: item.occurred_at):
         group = list(grouped)
         commands = {item.value for item in group if item.kind in {'replace', 'revoke'}}
         if commands:
             if len(commands) == 1:
                 active = next(iter(commands))
                 pending.clear()
+                counts = dict.fromkeys(values, 0)
+                last_reset = order
             continue
         batch: dict[str, set[str]] = {}
         for item in group:
@@ -93,18 +97,23 @@ def decide_preference(axis: str, prior: str | None, evidence: list[PreferenceEvi
             batch.setdefault(item.task, set()).add(item.value)
         for task, task_values in batch.items():
             value = next(iter(task_values)) if len(task_values) == 1 else None
+            previous = pending.pop(task, None)
+            if previous is not None:
+                counts[previous] -= 1
             if active is not None and value == active:
-                pending.pop(task, None)
+                continue
             else:
                 pending[task] = value
+                if value is not None:
+                    counts[value] += 1
         if active is not None:
             opposite = next(value for value in values if value != active)
             same_batch = sum(task_values == {active} for task_values in batch.values())
             opposite_batch = sum(task_values == {opposite} for task_values in batch.values())
             if opposite_batch >= 2 and same_batch == opposite_batch:
                 pending.clear()
+                counts = dict.fromkeys(values, 0)
                 continue
-        counts = {value: sum(v == value for v in pending.values()) for value in values}
         winners = [value for value in values if counts[value] >= 2]
         if not winners:
             continue
@@ -116,4 +125,16 @@ def decide_preference(axis: str, prior: str | None, evidence: list[PreferenceEvi
         if winner != active:
             active = winner
             pending.clear()
-    return active
+            counts = dict.fromkeys(values, 0)
+            last_reset = order
+    return active, last_reset
+
+
+def decide_preference(axis: str, prior: str | None, evidence: list[PreferenceEvidence], *, prior_decided_at: int | None = None) -> str | None:
+    return _decide_preference(axis, prior, evidence, prior_decided_at=prior_decided_at)[0]
+
+
+def propose_preference_decision(axis: str, prior: str | None, boundary: int | None,
+                                evidence: list[PreferenceEvidence]) -> tuple[str | None, int | None]:
+    """Return the resulting value and last reset order, without persisting either."""
+    return _decide_preference(axis, prior, evidence, prior_decided_at=boundary)

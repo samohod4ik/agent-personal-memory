@@ -1,6 +1,6 @@
 from unittest import TestCase
 
-from agent_personal_memory.preference_policy import PreferenceEvidence, decide_preference, classify_preference_text
+from agent_personal_memory.preference_policy import PreferenceEvidence, decide_preference, classify_preference_text, propose_preference_decision
 
 
 def evidence(source, task, value, *, axis='reply_length', at=1, version=1, scope='global', kind='correction',
@@ -15,6 +15,13 @@ def evidence(source, task, value, *, axis='reply_length', at=1, version=1, scope
 
 
 class PreferencePolicyTests(TestCase):
+    def test_proposal_reports_the_trusted_order_of_last_decision_or_reset(self):
+        votes=[evidence('a','a','brief',at=1),evidence('b','b','brief',at=2),
+               evidence('r',None,None,at=3,kind='revoke',answer=None,association=False)]
+        self.assertEqual(propose_preference_decision('reply_length',None,None,votes),(None,3))
+        self.assertEqual(propose_preference_decision('reply_length',None,3,votes),(None,None))
+        self.assertEqual(propose_preference_decision('reply_length',None,None,votes[:2]),('brief',2))
+
     def test_classifier_requires_an_exact_supported_global_statement(self):
         self.assertEqual(classify_preference_text('Пиши кратко'), ('reply_length', 'brief', 'correction'))
         self.assertEqual(classify_preference_text('Теперь всегда: Сначала причину'), ('test_report', 'reason', 'replace'))
