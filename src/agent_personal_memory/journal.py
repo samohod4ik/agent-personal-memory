@@ -429,7 +429,7 @@ def remember_from_evidence(actor: Actor, *, source_id: str, source_version: int,
     from .reconcile import propose_reconciliations
     proposed = propose_reconciliations(actor, cid, store=store)
     result = {"claim_id": cid, "claim_version_id": vid, "version": 1, "state": "candidate", "reconciliations": proposed}
-    if store.get_memory_mode(actor) == "auto_insight" and not proposed:
+    if actor.platform != "bb" and store.get_memory_mode(actor) == "auto_insight" and not proposed:
         result.update(store.confirm_claim(actor, cid, reliable_source_id=source_id))
     return result
 
@@ -540,6 +540,8 @@ def erase_evidence_on(store, conn, tenant, claim_id, now):
             conn.execute("UPDATE memory_keys SET wrapped_dek=? WHERE tenant_id=? AND entity_kind='source' AND entity_id=? AND version=?", (wrapped, tenant, sid, version["version"]))
             conn.execute("UPDATE memory_source_versions SET snapshot_enc=?,locator_enc=?,metadata_enc=?,content_hash=? WHERE id=?", (snap, loc, meta, content_hash_for(redacted.encode()), version["id"]))
         conn.execute("UPDATE memory_journal SET redacted=1 WHERE tenant_id=? AND source_id=?", (tenant, sid))
+        from .owner_attestation import destroy_owner_attestations_on
+        destroy_owner_attestations_on(store, conn, tenant, sid, now)
         erase_derived_sources_on(store, conn, tenant, sid)
     conn.execute("DELETE FROM memory_evidence WHERE tenant_id=? AND claim_id=?", (tenant, claim_id))
     conn.execute("DELETE FROM memory_relations WHERE tenant_id=? AND (from_claim_id=? OR to_claim_id=?)", (tenant, claim_id, claim_id))

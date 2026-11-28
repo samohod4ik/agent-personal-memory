@@ -390,8 +390,11 @@ class LayeredMemoryTests(unittest.TestCase):
         for budget in (1, 5, 100):
             result = apm.recall(ALICE, query="tea", token_budget=budget, store=self.store)
             self.assertLessEqual(result["budgets"]["tokens_estimated"], budget)
-            result = apm.assemble_context(ALICE, memory_store=self.store, token_budget=budget, include_core=True)
+            result = apm.assemble_context(ALICE, memory_store=self.store, token_budget=budget, include_core=True, query_text='tea')
             self.assertLessEqual(result["budgets"]["tokens_estimated"], budget)
+            if budget == 100:
+                self.assertIn('tea', result['core']['text'])
+                self.assertTrue(result['personal']['items'])
 
     def test_period_boundaries_hierarchy_and_pending_progress(self):
         self.fact()
@@ -543,7 +546,7 @@ class LayeredMemoryTests(unittest.TestCase):
         reopened = apm.PersonalMemoryStore(self.tmp.name)
         self.assertEqual(reopened.get_source(ALICE, event["source_id"])["snapshot"], b"A very unique private memory phrase.")
         with closing(reopened._connect()) as conn:
-            self.assertEqual(conn.execute("SELECT version FROM memory_schema").fetchone()[0], 7)
+            self.assertEqual(conn.execute("SELECT version FROM memory_schema").fetchone()[0], 8)
 
 
 if __name__ == "__main__":

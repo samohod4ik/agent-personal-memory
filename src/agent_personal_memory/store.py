@@ -60,7 +60,7 @@ from .validation import (
 
 logger = logging.getLogger("plugins.personal-memory")
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 _CREATE_SCHEMA_SQL = (
     """
@@ -546,6 +546,11 @@ class PersonalMemoryStore:
                     conn.execute("""CREATE TABLE IF NOT EXISTS memory_quarantined_sources (
                         tenant_id TEXT NOT NULL, source_id TEXT NOT NULL,
                         PRIMARY KEY(tenant_id,source_id), FOREIGN KEY(source_id) REFERENCES memory_sources(id))""")
+                if current < 8:
+                    conn.execute("""CREATE TABLE IF NOT EXISTS memory_owner_attestations (
+                        tenant_id TEXT NOT NULL, source_id TEXT NOT NULL, version INTEGER NOT NULL,
+                        payload_enc BLOB NOT NULL, PRIMARY KEY(tenant_id,source_id,version),
+                        FOREIGN KEY(source_id) REFERENCES memory_sources(id))""")
                 if current < self.SCHEMA_VERSION:
                     conn.execute(
                         "INSERT OR REPLACE INTO memory_schema(id, version) VALUES (1, ?)",
@@ -3141,6 +3146,8 @@ class PersonalMemoryStore:
                     continue
                 self._erase_claim_on(conn, tenant_id=tenant_id, claim_id=claim_id, _redact_sources=_redact_dependents)
         now = utcnow_iso()
+        from .owner_attestation import destroy_owner_attestations_on
+        destroy_owner_attestations_on(self, conn, tenant_id, source_id, now)
         self._destroy_source_blobs(conn, tenant_id=tenant_id, source_id=source_id)
         conn.execute(
             "UPDATE memory_source_versions SET content_hash = '', deletion_state = 'deleted' "

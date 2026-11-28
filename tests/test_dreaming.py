@@ -80,6 +80,18 @@ class DreamingTests(unittest.TestCase):
         self.assertNotIn("reviews", requests[0]["contract"].lower())
         self.assertFalse(requests[0]["allow_reviews"])
 
+    def test_candidate_contract_distinguishes_durable_and_transient(self):
+        requests = []
+        def judge(request):
+            requests.append(request)
+            return {"selected_claim_ids": [], "usage": {"input_tokens": 1, "output_tokens": 1}}
+        self.assertEqual(self.run_period(judge)["status"], "completed")
+        contract = requests[0]["contract"].lower()
+        self.assertIn("durable", contract)
+        self.assertIn("one-off", contract)
+        self.assertIn("project", contract)
+        self.assertIn("sensitive", contract)
+
     def test_false_done_does_not_override_failed_tool(self):
         failure = self.receipt()
         reply = self.turn("Done, production is updated.", "done", role="assistant", origin="derived",

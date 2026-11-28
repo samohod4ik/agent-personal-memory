@@ -1,0 +1,111 @@
+"""Pure decision policy over already verified, current evidence.
+
+Callers must independently verify owner provenance, task association and the
+classified statement against the original source before constructing evidence.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from itertools import groupby
+
+
+_VALUES = {'reply_length': frozenset({'brief', 'detailed'}), 'test_report': frozenset({'command', 'reason'})}
+_PHRASES = {
+    ('reply_length', 'brief'): frozenset({'пиши кратко', 'отвечай кратко', 'покороче', 'be brief', 'shorter'}),
+    ('reply_length', 'detailed'): frozenset({'пиши подробно', 'отвечай подробно', 'подробнее', 'more detail', 'be detailed'}),
+    ('test_report', 'command'): frozenset({'сначала команду', 'команду сначала', 'command first'}),
+    ('test_report', 'reason'): frozenset({'сначала причину', 'причину сначала', 'reason first'}),
+}
+
+
+@dataclass(frozen=True)
+class PreferenceEvidence:
+    source: str
+    source_version: int
+    canonical_source: str
+    task: str | None
+    answer: str | None
+    axis: str
+    value: str | None
+    occurred_at: int
+    scope: str
+    kind: str
+    owner_attested: bool
+    task_attested: bool
+    source_text: str
+    target_bound: bool = False
+    project: str | None = None
+
+
+def _grounded_statement(item: PreferenceEvidence) -> bool:
+    if not isinstance(item.source_text, str):
+        return False
+    text = ' '.join(item.source_text.casefold().replace('ё', 'е').strip().rstrip('.!?').split())
+    if item.kind == 'revoke':
+        return item.target_bound is True and text in {'это больше не мое предпочтение', 'this is no longer my preference'}
+    if item.kind == 'replace':
+        prefixes = ('теперь всегда: ', 'теперь всегда ', 'from now on always: ', 'from now on always ')
+        prefix = next((prefix for prefix in prefixes if text.startswith(prefix)), None)
+        if prefix is None:
+            return False
+        text = text[len(prefix):]
+    return text in _PHRASES.get((item.axis, item.value), frozenset())
+
+
+def decide_preference(axis: str, prior: str | None, evidence: list[PreferenceEvidence], *, prior_decided_at: int | None = None) -> str | None:
+    values = _VALUES.get(axis)
+    if values is None or (prior is not None and prior not in values):
+        raise ValueError('unsupported preference axis or prior')
+    if (prior is not None and type(prior_decided_at) is not int) or (prior_decided_at is not None and type(prior_decided_at) is not int):
+        raise ValueError('prior decision needs an authoritative ordering boundary')
+    current: dict[str, PreferenceEvidence] = {}
+    for item in evidence:
+        if item.axis != axis or not isinstance(item.source, str) or not item.source or not isinstance(item.canonical_source, str) or not item.canonical_source or type(item.source_version) is not int or item.source_version < 1 or type(item.occurred_at) is not int:
+            continue
+        old = current.get(item.canonical_source)
+        if old is None or (item.source_version, item.occurred_at) > (old.source_version, old.occurred_at):
+            current[item.canonical_source] = item
+    accepted = [item for item in current.values() if (prior_decided_at is None or item.occurred_at > prior_decided_at) and item.owner_attested is True and item.scope == 'global' and _grounded_statement(item) and
+                ((item.kind == 'correction' and item.task_attested is True and isinstance(item.task, str) and item.task and isinstance(item.answer, str) and item.answer and item.value in values) or
+                 (item.kind == 'replace' and item.value in values) or (item.kind == 'revoke' and item.value is None))]
+    accepted.sort(key=lambda item: item.occurred_at)
+    active = prior
+    pending: dict[str, str | None] = {}
+    for _, grouped in groupby(accepted, key=lambda item: item.occurred_at):
+        group = list(grouped)
+        commands = {item.value for item in group if item.kind in {'replace', 'revoke'}}
+        if commands:
+            if len(commands) == 1:
+                active = next(iter(commands))
+                pending.clear()
+            continue
+        batch: dict[str, set[str]] = {}
+        for item in group:
+            assert item.task is not None and item.value is not None
+            batch.setdefault(item.task, set()).add(item.value)
+        for task, task_values in batch.items():
+            value = next(iter(task_values)) if len(task_values) == 1 else None
+            if active is not None and value == active:
+                pending.pop(task, None)
+            else:
+                pending[task] = value
+        if active is not None:
+            opposite = next(value for value in values if value != active)
+            same_batch = sum(task_values == {active} for task_values in batch.values())
+            opposite_batch = sum(task_values == {opposite} for task_values in batch.values())
+            if opposite_batch >= 2 and same_batch == opposite_batch:
+                pending.clear()
+                continue
+        counts = {value: sum(v == value for v in pending.values()) for value in values}
+        winners = [value for value in values if counts[value] >= 2]
+        if not winners:
+            continue
+        best = max(counts[value] for value in winners)
+        winners = [value for value in winners if counts[value] == best]
+        if len(winners) != 1:
+            continue
+        winner = winners[0]
+        if winner != active:
+            active = winner
+            pending.clear()
+    return active

@@ -23,8 +23,13 @@ def current_claims_on(store, conn, tenant, *, include_auto_core=True):
         AND v.version=(SELECT MAX(x.version) FROM memory_claim_versions x WHERE x.claim_id=c.id)
         ORDER BY v.created_at DESC,c.id""", (tenant, now, now, now)).fetchall()
     out, automatic = [], []
+    principal = conn.execute("SELECT platform FROM memory_principals WHERE id=?", (tenant,)).fetchone()
     for row in rows:
         is_auto = row["change_reason"] == REPLY_LENGTH_POLICY
+        if is_auto and principal and principal['platform'] == 'bb':
+            # Legacy BB protocol signals were not host-authenticated owner
+            # attestations. Preserve their versions, but never personalize.
+            continue
         if is_auto and not include_auto_core:
             continue
         content, _ = store._decrypt_claim_fields(conn, tenant_id=tenant, claim_id=row["claim_id"], version_row=row)

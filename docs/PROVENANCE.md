@@ -544,6 +544,8 @@ Post-merge-queue review round (`lanes/pm-oss-core`, reviewer sonnet5):
 | `src/agent_personal_memory/diff_exact.py` | — | — | added | Original suffix automaton implementation preserving Python difflib match semantics; no external code copied |
 | `src/agent_personal_memory/resources.py` | — | — | added | Original process memory availability checks for Windows and Linux |
 | `src/agent_personal_memory/revision_registry.py` | — | — | added | Original external revision ledger and offline recovery; no external code copied |
+| `src/agent_personal_memory/preference_policy.py` | — | — | added | Pure verified-evidence preference decision policy |
+| `src/agent_personal_memory/owner_attestation.py` | — | — | added | Encrypted version-bound host receipt cache; live revalidation required |
 | `tests/test_m1_diff_parity.py` | — | — | added | Original exhaustive and seeded synthetic parity checks against Python difflib |
 
 | `src/agent_personal_memory/layered.py` | — | — | added | Original layered-memory implementation, tests or documentation for #6 |
@@ -557,6 +559,8 @@ Post-merge-queue review round (`lanes/pm-oss-core`, reviewer sonnet5):
 | `tests/test_auto_core.py` | — | — | added | Original promotion, cache, evidence and conflict regressions from the BB reply-length pilot |
 | `tests/test_erasure_impact.py` | — | — | added | Original erasure scope and confirmation regressions from the BB pilot |
 | `tests/test_revision_registry.py` | — | — | added | Original external ledger, truncation and recovery regressions |
+| `tests/test_preference_policy.py` | — | — | added | Independent-task and scope decision regressions |
+| `tests/test_owner_attestation.py` | — | — | added | Version-bound receipt, privacy and erasure regressions |
 | `tests/test_journal_reconciliation.py` | — | — | added | Original replay and capture lineage regressions from the BB pilot |
 | `bench/layered_bench.py` | — | — | added | Original layered-memory implementation, tests or documentation for #6 |
 | `bench/test_layered_bench.py` | — | — | added | Original layered-memory implementation, tests or documentation for #6 |

@@ -173,6 +173,9 @@ def _batch_contract(allow_reviews):
     contract = ("Return selected_claim_ids, optional proposals "
                 "[{source_id,source_version,start,end,claim_kind}], and "
                 "usage.input_tokens/output_tokens. Whole-statement direct-user source spans only. ")
+    contract += ("Propose durable owner preferences, personal facts, decisions or enduring work agreements. "
+                 "Exclude one-off requests, transient task state, fragments and project-only technical parameters. "
+                 "Never infer sensitive attributes such as health; uncertain scope or authorship is not global evidence. ")
     if allow_reviews:
         contract += ("Optional reviews: assessment {kind,environment:{project,host,revision},"
                      "evidence:[{source_id,source_version}],verdict:supported|contradicted|conflicting|insufficient,summary}; "

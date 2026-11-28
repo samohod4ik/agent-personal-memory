@@ -129,6 +129,12 @@ class ContextAssemblerTests(unittest.TestCase):
             self.assertIn("created_at", item["provenance"])
             self.assertIn("content", item)
 
+    def test_bb_context_excludes_candidates_by_default(self) -> None:
+        actor = Actor(platform="bb", user_id="bb-owner")
+        self._create(actor, b"unconfirmed")
+        self.assertEqual(self._assemble(actor)["personal"]["items"], [])
+        self.assertEqual(len(self._assemble(actor, states=["candidate"])["personal"]["items"]), 1)
+
     def test_cross_tenant_actor_gets_empty_personal(self) -> None:
         source = self._register(ALICE, snapshot=b"src-a", external_ref="ref-a")
         self._create(ALICE, b"alice-only", source_ids=[str(source["source_id"])])

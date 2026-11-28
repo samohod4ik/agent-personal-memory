@@ -149,6 +149,10 @@ def query_claims(
                     "AND (v.expires_at IS NULL OR v.expires_at > ?)"
                 )
                 params: list[object] = [tenant_id, now]
+                if actor.platform == "bb":
+                    # Historical BB auto policy predates owner provenance.
+                    sql += " AND (v.change_reason IS NULL OR v.change_reason <> ?)"
+                    params.append("auto_core_reply_length")
                 if state_filter is None:
                     active = sorted(
                         item.value for item in ACTIVE_READ_STATES

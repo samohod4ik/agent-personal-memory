@@ -1,0 +1,40 @@
+from datetime import datetime,timedelta,timezone
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+import hashlib
+
+import agent_personal_memory as apm
+from agent_personal_memory.owner_attestation import attach_owner_attestation, get_owner_attestation
+
+
+class OwnerAttestationTests(TestCase):
+    def setUp(self):
+        directory=TemporaryDirectory();self.addCleanup(directory.cleanup)
+        self.store=apm.PersonalMemoryStore(data_dir=directory.name);self.actor=apm.Actor('bb','test-owner')
+        self.time=(datetime.now(timezone.utc)-timedelta(days=1)).replace(microsecond=0)
+        self.occurred=self.time.isoformat().replace('+00:00','Z');self.text='Synthetic verified turn.'
+        self.item=apm.record_turn(self.actor,event_id='bb-thr_test-thr_test:user-seed:5',text=self.text,
+            occurred_at=self.occurred,session_id='thr_test',store=self.store,policy=apm.CapturePolicy(True))
+        self.proof={'server_id':'srv_test','source_event_id':'evt_test','sequence':5,
+                    'text_sha256':hashlib.sha256(self.text.encode()).hexdigest(),'created_at_ms':int(self.time.timestamp()*1000)}
+    def test_attestation_is_version_bound_idempotent_and_encrypted(self):
+        self.assertTrue(attach_owner_attestation(self.actor,self.item['source_id'],self.item['version'],self.proof,store=self.store))
+        self.assertTrue(attach_owner_attestation(self.actor,self.item['source_id'],self.item['version'],self.proof,store=self.store))
+        self.assertEqual(get_owner_attestation(self.actor,self.item['source_id'],self.item['version'],store=self.store),self.proof)
+        with self.store._tx() as conn:
+            self.assertNotIn(b'evt_test',bytes(conn.execute('select payload_enc from memory_owner_attestations').fetchone()[0]))
+        apm.record_turn(self.actor,event_id='bb-thr_test-thr_test:user-seed:5',text='changed',occurred_at=self.occurred,
+            session_id='thr_test',store=self.store,policy=apm.CapturePolicy(True))
+        self.assertIsNone(get_owner_attestation(self.actor,self.item['source_id'],self.item['version'],store=self.store))
+    def test_wrong_hash_timestamp_or_other_actor_is_rejected(self):
+        for bad in ({**self.proof,'text_sha256':'0'*64},{**self.proof,'created_at_ms':self.proof['created_at_ms']+1000}):
+            self.assertFalse(attach_owner_attestation(self.actor,self.item['source_id'],self.item['version'],bad,store=self.store))
+        self.assertFalse(attach_owner_attestation(apm.Actor('bb','other'),self.item['source_id'],self.item['version'],self.proof,store=self.store))
+    def test_source_forget_destroys_attestation_and_key(self):
+        self.assertTrue(attach_owner_attestation(self.actor,self.item['source_id'],self.item['version'],self.proof,store=self.store))
+        self.store.erase_source(self.actor,self.item['source_id'])
+        self.assertIsNone(get_owner_attestation(self.actor,self.item['source_id'],self.item['version'],store=self.store))
+        with self.store._tx() as conn:
+            self.assertEqual(conn.execute('select count(*) from memory_owner_attestations').fetchone()[0],0)
+            key=conn.execute("select wrapped_dek,destroyed_at from memory_keys where entity_kind='owner_attestation'").fetchone()
+            self.assertTrue(key is None or key['destroyed_at'] is not None)

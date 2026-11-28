@@ -1,7 +1,10 @@
 """Independent registry rejects missing/truncated history before serving data."""
 import shutil
+import hashlib
+import sqlite3
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
@@ -57,6 +60,44 @@ class RevisionRegistryTests(unittest.TestCase):
     def test_registry_contains_no_source_text(self):
         self.record('old', 'A synthetic secretless distinctive original.')
         self.assertNotIn(b'A synthetic secretless distinctive original.', (self.registry / 'ledger.jsonl').read_bytes())
+
+    def test_owner_receipt_tampering_fails_closed_before_read(self):
+        from agent_personal_memory.owner_attestation import attach_owner_attestation
+        actor = apm.Actor('bb', 'registry-owner')
+        when = (datetime.now(timezone.utc) - timedelta(days=1)).replace(microsecond=0)
+        text = 'Synthetic owner statement.'
+        item = apm.record_turn(actor, event_id='bb-thr_test-thr_test:user-seed:5', text=text,
+            occurred_at=when.isoformat().replace('+00:00', 'Z'), session_id='thr_test',
+            policy=apm.CapturePolicy(True), store=self.store)
+        proof = {'server_id': 'srv_test', 'source_event_id': 'evt_test', 'sequence': 5,
+            'text_sha256': hashlib.sha256(text.encode()).hexdigest(), 'created_at_ms': int(when.timestamp()*1000)}
+        self.assertTrue(attach_owner_attestation(actor, item['source_id'], item['version'], proof, store=self.store))
+        with sqlite3.connect(self.data / 'personal_memory.db') as conn:
+            conn.execute('DELETE FROM memory_owner_attestations WHERE source_id=?', (item['source_id'],))
+        with self.assertRaises(RegistryError):
+            apm.PersonalMemoryStore(self.data, registry_dir=self.registry)
+
+    def test_restore_does_not_resurrect_forgotten_owner_receipt(self):
+        from agent_personal_memory.owner_attestation import attach_owner_attestation, get_owner_attestation
+        actor = apm.Actor('bb', 'registry-owner')
+        when = (datetime.now(timezone.utc) - timedelta(days=1)).replace(microsecond=0)
+        text = 'Synthetic owner statement.'
+        item = apm.record_turn(actor, event_id='bb-thr_test-thr_test:user-seed:5', text=text,
+            occurred_at=when.isoformat().replace('+00:00', 'Z'), session_id='thr_test',
+            policy=apm.CapturePolicy(True), store=self.store)
+        proof = {'server_id': 'srv_test', 'source_event_id': 'evt_test', 'sequence': 5,
+            'text_sha256': hashlib.sha256(text.encode()).hexdigest(), 'created_at_ms': int(when.timestamp()*1000)}
+        self.assertTrue(attach_owner_attestation(actor, item['source_id'], item['version'], proof, store=self.store))
+        snapshot = self.root / 'snapshot'
+        shutil.copytree(self.data, snapshot)
+        self.store.erase_source(actor, item['source_id'])
+        shutil.rmtree(self.data)
+        restore_snapshot(snapshot, self.registry, self.data)
+        restored = apm.PersonalMemoryStore(self.data, registry_dir=self.registry)
+        self.assertIsNone(get_owner_attestation(actor, item['source_id'], item['version'], store=restored))
+        with restored._tx() as conn:
+            self.assertEqual(conn.execute('SELECT count(*) FROM memory_owner_attestations').fetchone()[0], 0)
+            self.assertEqual(conn.execute("SELECT count(*) FROM memory_keys WHERE entity_kind='owner_attestation' AND wrapped_dek IS NOT NULL").fetchone()[0], 0)
 
     def test_lost_head_or_key_blocks_running_store(self):
         self.record('old', 'Synthetic source.')

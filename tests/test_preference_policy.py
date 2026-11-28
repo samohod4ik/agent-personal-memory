@@ -1,0 +1,64 @@
+from unittest import TestCase
+
+from agent_personal_memory.preference_policy import PreferenceEvidence, decide_preference
+
+
+def evidence(source, task, value, *, axis='reply_length', at=1, version=1, scope='global', kind='correction',
+             owner=True, association=True, answer='answer', project='same-project', canonical=None, text=None):
+    phrases={'brief':'Пиши кратко','detailed':'Пиши подробно','command':'Сначала команду','reason':'Сначала причину'}
+    if text is None:
+        text = 'Это больше не моё предпочтение' if kind == 'revoke' else phrases[value]
+        if kind == 'replace': text = 'Теперь всегда: ' + text
+    return PreferenceEvidence(source=source, source_version=version, canonical_source=canonical or source,
+        task=task, answer=answer, axis=axis, value=value, occurred_at=at, scope=scope, kind=kind,
+        owner_attested=owner, task_attested=association, project=project, source_text=text, target_bound=kind=='revoke')
+
+
+class PreferencePolicyTests(TestCase):
+    def test_two_independent_tasks_same_project_and_replays(self):
+        for axis, one, two in [('reply_length','brief','detailed'),('test_report','command','reason')]:
+            votes=[evidence('s1','task1',one,axis=axis), evidence('s1-copy','task1',one,axis=axis,canonical='s1'),
+                   evidence('s2','task1',one,axis=axis,at=2)]
+            self.assertIsNone(decide_preference(axis,None,votes))
+            votes.append(evidence('s3','task2',one,axis=axis,at=3))
+            self.assertEqual(decide_preference(axis,None,votes),one)
+            votes += [evidence('s4','task3',two,axis=axis,at=4),evidence('s4-copy','task3',two,axis=axis,at=5,canonical='s4')]
+            self.assertEqual(decide_preference(axis,one,votes,prior_decided_at=0),one)
+            votes.append(evidence('s5','task4',two,axis=axis,at=6))
+            self.assertEqual(decide_preference(axis,one,votes,prior_decided_at=0),two)
+
+    def test_scope_provenance_and_answer_are_required(self):
+        baseline=[evidence('a','a','brief'),evidence('b','b','brief')]
+        for overrides in ({'scope':'once'},{'scope':'project'},{'owner':False},{'owner':'true'},{'association':False},{'association':'true'},{'answer':None}):
+            bad=evidence('b','b','brief',**overrides)
+            self.assertIsNone(decide_preference('reply_length',None,[baseline[0],bad]))
+
+    def test_classification_cannot_hide_once_scope_negation_or_quotation(self):
+        good=evidence('a','a','brief')
+        for text in ('Пиши кратко только в этот раз', 'В этом проекте пиши кратко',
+                     'Не пиши кратко', 'Он сказал: «Пиши кратко»'):
+            self.assertIsNone(decide_preference('reply_length',None,[good,evidence('b','b','brief',text=text)]))
+
+    def test_equal_conflict_retains_prior_and_explicit_changes_win(self):
+        votes=[evidence('a','a','brief'),evidence('b','b','brief'),evidence('c','c','detailed'),evidence('d','d','detailed')]
+        self.assertIsNone(decide_preference('reply_length',None,votes))
+        self.assertEqual(decide_preference('reply_length','brief',votes,prior_decided_at=0),'brief')
+        votes.append(evidence('e',None,'detailed',at=2,kind='replace',answer=None,association=False))
+        self.assertEqual(decide_preference('reply_length','brief',votes,prior_decided_at=0),'detailed')
+        votes.append(evidence('f',None,None,at=3,kind='revoke',answer=None,association=False))
+        self.assertIsNone(decide_preference('reply_length','brief',votes,prior_decided_at=0))
+
+    def test_current_revision_only_and_reset_after_change(self):
+        votes=[evidence('a','a','brief',version=2,at=2),evidence('a','a','detailed',version=1,at=9),
+               evidence('b','b','brief',at=3),evidence('c',None,'detailed',at=4,kind='replace',answer=None,association=False),
+               evidence('d','c','brief',at=5)]
+        self.assertEqual(decide_preference('reply_length',None,votes),'detailed')
+        votes.append(evidence('e','d','brief',at=6))
+        self.assertEqual(decide_preference('reply_length',None,votes),'brief')
+
+    def test_previous_decision_bounds_counterevidence_after_restart(self):
+        votes=[evidence('old1','a','detailed',at=1),evidence('old2','b','detailed',at=2),
+               evidence('new1','c','detailed',at=11)]
+        self.assertEqual(decide_preference('reply_length','brief',votes,prior_decided_at=10),'brief')
+        votes.append(evidence('new2','d','detailed',at=12))
+        self.assertEqual(decide_preference('reply_length','brief',votes,prior_decided_at=10),'detailed')
