@@ -11,10 +11,10 @@ from itertools import groupby
 
 _VALUES = {'reply_length': frozenset({'brief', 'detailed'}), 'test_report': frozenset({'command', 'reason'})}
 _PHRASES = {
-    ('reply_length', 'brief'): frozenset({'пиши кратко', 'отвечай кратко', 'покороче', 'be brief', 'shorter'}),
-    ('reply_length', 'detailed'): frozenset({'пиши подробно', 'отвечай подробно', 'подробнее', 'more detail', 'be detailed'}),
-    ('test_report', 'command'): frozenset({'сначала команду', 'команду сначала', 'command first'}),
-    ('test_report', 'reason'): frozenset({'сначала причину', 'причину сначала', 'reason first'}),
+    ('reply_length', 'brief'): frozenset({'пиши кратко', 'отвечай кратко', 'покороче', 'отвечай короче', 'пожалуйста, отвечай короче', 'be brief', 'shorter'}),
+    ('reply_length', 'detailed'): frozenset({'пиши подробно', 'отвечай подробно', 'подробнее', 'дай более подробный ответ', 'more detail', 'be detailed'}),
+    ('test_report', 'command'): frozenset({'сначала команду', 'команду сначала', 'в отчете об ошибке теста сначала покажи команду', 'command first'}),
+    ('test_report', 'reason'): frozenset({'сначала причину', 'причину сначала', 'в отчете об ошибке теста сначала укажи причину', 'reason first'}),
 }
 
 

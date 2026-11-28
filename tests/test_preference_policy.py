@@ -15,6 +15,31 @@ def evidence(source, task, value, *, axis='reply_length', at=1, version=1, scope
 
 
 class PreferencePolicyTests(TestCase):
+    def test_mixed_eleven_candidates_only_clear_two_axis_corrections_vote(self):
+        # Synthetic representatives of the previously observed mixed categories.
+        cases = [
+            ('Отвечай короче', ('reply_length','brief','correction')),
+            ('Дай более подробный ответ', ('reply_length','detailed','correction')),
+            ('В отчете об ошибке теста сначала покажи команду', ('test_report','command','correction')),
+            ('В отчете об ошибке теста сначала укажи причину', ('test_report','reason','correction')),
+            ('Пиши кратко только в этот раз', None),
+            ('В этом проекте отвечай короче', None),
+            ('Не отвечай короче', None),
+            ('Она сказала: «Отвечай короче»', None),
+            ('Люблю кофе', None),
+            ('Обнови зависимости проекта', None),
+            ('Отвечай кратко или подробно', None),
+        ]
+        self.assertEqual(len(cases),11)
+        for text, expected in cases:
+            with self.subTest(text=text): self.assertEqual(classify_preference_text(text), expected)
+        votes=[evidence('a','one','brief',text=cases[0][0]),
+               evidence('b','two','brief',at=2,text='Пожалуйста, отвечай короче')]
+        self.assertEqual(decide_preference('reply_length',None,votes),'brief')
+        for text in ('Пожалуйста, не отвечай короче','Не только отвечай короче',
+                     'Пожалуйста, отвечай короче здесь','«Пожалуйста, отвечай короче»'):
+            self.assertIsNone(classify_preference_text(text))
+
     def test_verified_source_converter_requires_task_or_bound_revoke(self):
         proof={'server_id':'srv','source_event_id':'event','ingress_order':9}
         self.assertIsNone(evidence_from_verified_source('s',1,'Пиши кратко',proof))
