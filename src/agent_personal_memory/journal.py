@@ -215,6 +215,9 @@ def record_turn(actor: Actor, *, event_id: str, text: str, occurred_at: str,
         vid = store._insert_source_version(conn, tenant_id=tenant, source_id=sid, version=version,
                 fields={"snapshot": snapshot, "external_ref": event_id, "metadata": metadata,
                         "content_hash": content_hash_for(snapshot), "observed_at": occurred_at, "retention_class": "standard"}, now=utcnow_iso())
+        if version > 1:
+            from .preference_decisions import erase_dependent_decisions_on
+            erase_dependent_decisions_on(store, conn, tenant, sid, preserve_history=True)
         conn.execute("INSERT INTO memory_capture_generation VALUES(?,?,?) ON CONFLICT(source_id) DO UPDATE SET generation=excluded.generation", (sid, tenant, generation_on(conn, tenant)))
         return {"status": "recorded", "source_id": sid, "version": version, "source_version_id": vid}
 
@@ -233,6 +236,20 @@ def get_journal_event(actor: Actor, *, event_id: str, store: PersonalMemoryStore
             return None
         capture = conn.execute("SELECT generation FROM memory_capture_generation WHERE tenant_id=? AND source_id=?", (tenant, row["source_id"])).fetchone()
         return {"source_id": row["source_id"], "version": active["version"], "source_version_id": active["id"], "occurred_at": row["occurred_at"], "generation": capture[0] if capture else None}
+
+
+def journal_event_status(actor: Actor, event_id: str, *, store: PersonalMemoryStore) -> dict:
+    """Check keyed identity and tombstone without opening an original."""
+    _text(event_id,'event_id',512)
+    with store._tx() as conn:
+        tenant=store._ensure_principal_on(conn,actor)
+        event_hash=keyed_lookup_hash(derive_lookup_key(store._kek),tenant,'journal',event_id)
+        row=conn.execute('SELECT source_id,redacted,expires_at FROM memory_journal WHERE tenant_id=? AND event_hash=?',(tenant,event_hash)).fetchone()
+        if row is None: return {'status':'unknown'}
+        if row['redacted'] or row['expires_at'] <= utcnow_iso(): return {'status':'inactive'}
+        active=store._newest_active_version(conn,tenant,row['source_id'])
+        if active is None: return {'status':'inactive'}
+        return {'status':'active','source_id':row['source_id'],'version':active['version']}
 
 
 def erase_derived_sources_on(store, conn, tenant, source_id):

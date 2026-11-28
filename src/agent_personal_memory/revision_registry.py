@@ -140,7 +140,7 @@ class RevisionRegistry:
             if not hmac.compare_digest(signature, self._mac(head)):
                 raise RegistryError('registry head authentication failed')
             count, previous = 0, ''
-            state = {'store': None, 'location': None, 'derived': {}, 'principals': {}, 'sources': {}, 'claims': {}, 'generations': {}, 'jobs': {}, 'deletions': {}, 'watermarks': {}}
+            state = {'store': None, 'location': None, 'derived': {}, 'principals': {}, 'sources': {}, 'claims': {}, 'generations': {}, 'jobs': {}, 'deletions': {}, 'watermarks': {}, 'frontiers': {}}
             with self.log_path.open('rb') as stream:
                 for line in stream:
                     item = json.loads(line)
@@ -151,7 +151,7 @@ class RevisionRegistry:
                     for name in ('store', 'location'):
                         if name in changes:
                             state[name] = changes[name]
-                    for name in ('principals', 'sources', 'claims', 'generations', 'derived', 'jobs', 'deletions', 'watermarks'):
+                    for name in ('principals', 'sources', 'claims', 'generations', 'derived', 'jobs', 'deletions', 'watermarks', 'frontiers'):
                         for identity, value in changes.get(name, {}).items():
                             if value is None:
                                 state[name].pop(identity, None)
@@ -211,11 +211,22 @@ class RevisionRegistry:
                            'deleted': deleted is not None, 'digest': self._mac([[_cell(v, self.key) for v in row], versions, claim_keys.get(cid, []), supports.get(cid, []), evidences.get(cid, [])])}
         derived = {}
         watermark_keys = grouped("SELECT * FROM memory_keys WHERE entity_kind='preference_watermark' ORDER BY entity_id,version", 3)
+        frontier_keys = grouped("SELECT * FROM memory_keys WHERE entity_kind='preference_frontier' ORDER BY entity_id,version", 3)
+        frontiers = {}
+        for row in conn.execute('SELECT * FROM memory_preference_frontiers ORDER BY tenant_id,slot_hash'):
+            tenant,slot,epoch = row[0],row[1],row[2]
+            frontiers[f'{tenant}:{slot}']={'tenant':tenant,'slot':slot,'epoch':epoch,
+                'digest':self._mac([[_cell(v,self.key) for v in row],frontier_keys.get(slot,[])])}
+        preference_states = grouped('SELECT * FROM memory_preference_states ORDER BY slot_hash,version', 1)
+        preference_state_keys = grouped("SELECT * FROM memory_keys WHERE entity_kind='preference_state' ORDER BY entity_id,version", 3)
         watermarks = {}
         for row in conn.execute('SELECT * FROM memory_preference_watermarks ORDER BY tenant_id,slot_hash'):
             tenant, slot = row[0], row[1]
+            fingerprint = [[_cell(v,self.key) for v in row],watermark_keys.get(slot,[])]
+            if preference_states.get(slot) or preference_state_keys.get(slot):
+                fingerprint.append([preference_states.get(slot,[]),preference_state_keys.get(slot,[])])
             watermarks[f'{tenant}:{slot}'] = {'tenant':tenant, 'slot':slot,
-                'digest':self._mac([[_cell(v,self.key) for v in row],watermark_keys.get(slot,[])])}
+                'digest':self._mac(fingerprint)}
         jobs = {f'{row[0]}:{row[1]}': {'tenant': row[0], 'key': row[1], 'fingerprint': row[2], 'admitted': bool(row[6])}
                 for row in conn.execute('SELECT * FROM memory_jobs ORDER BY tenant_id,job_key')}
         for tenant in principals:
@@ -225,7 +236,7 @@ class RevisionRegistry:
             derived_tables['projection_keys'] = sorted(([_cell(value, self.key) for value in row] for row in conn.execute("SELECT * FROM memory_keys WHERE tenant_id=? AND entity_kind='projection'", (tenant,))), key=_json)
             derived[tenant] = self._mac(derived_tables)
         return {'store': self.store_marker, 'location': self.location_marker, 'derived': derived,
-                'principals': principals, 'sources': sources, 'claims': claims, 'generations': generations, 'jobs': jobs, 'deletions': deletions, 'watermarks':watermarks}
+                'principals': principals, 'sources': sources, 'claims': claims, 'generations': generations, 'jobs': jobs, 'deletions': deletions, 'watermarks':watermarks, 'frontiers':frontiers}
 
     def forgotten_lookup(self, tenant, kind, lookup):
         kind_hash = self._mac(['kind', kind])
@@ -243,9 +254,9 @@ class RevisionRegistry:
         if entries and entries[-1]['state'] == state:
             return
         head = json.loads(self.head_path.read_bytes())
-        previous = entries[-1]['state'] if entries else {'store': None, 'location': None, 'derived': {}, 'principals': {}, 'sources': {}, 'claims': {}, 'generations': {}, 'jobs': {}, 'deletions': {}, 'watermarks': {}}
+        previous = entries[-1]['state'] if entries else {'store': None, 'location': None, 'derived': {}, 'principals': {}, 'sources': {}, 'claims': {}, 'generations': {}, 'jobs': {}, 'deletions': {}, 'watermarks': {}, 'frontiers': {}}
         changes = {name: state[name] for name in ('store', 'location') if state[name] != previous[name]}
-        for name in ('principals', 'sources', 'claims', 'generations', 'derived', 'jobs', 'deletions', 'watermarks'):
+        for name in ('principals', 'sources', 'claims', 'generations', 'derived', 'jobs', 'deletions', 'watermarks', 'frontiers'):
             delta = {identity: state[name].get(identity) for identity in state[name].keys() | previous[name].keys()
                      if state[name].get(identity) != previous[name].get(identity)}
             if delta:
@@ -307,7 +318,7 @@ def _restore_locked(candidate: Path, registry: RevisionRegistry, output: Path) -
                 if destination.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
                     raise RegistryError('candidate database failed integrity check')
                 version = destination.execute('SELECT version FROM memory_schema WHERE id=1').fetchone()
-                if version is None or version[0] not in (6, 7, 8, 9):
+                if version is None or version[0] not in (6, 7, 8, 9, 10, 11):
                     raise RegistryError('candidate schema requires separate migration')
                 destination.execute('BEGIN IMMEDIATE')
                 if version[0] == 6:
@@ -315,7 +326,11 @@ def _restore_locked(candidate: Path, registry: RevisionRegistry, output: Path) -
                 if version[0] < 9:
                     destination.execute('CREATE TABLE IF NOT EXISTS memory_owner_attestations (tenant_id TEXT NOT NULL, source_id TEXT NOT NULL, version INTEGER NOT NULL, payload_enc BLOB NOT NULL, PRIMARY KEY(tenant_id,source_id,version), FOREIGN KEY(source_id) REFERENCES memory_sources(id))')
                     destination.execute('CREATE TABLE IF NOT EXISTS memory_preference_watermarks (tenant_id TEXT NOT NULL, slot_hash TEXT NOT NULL, payload_enc BLOB, unavailable INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(tenant_id,slot_hash))')
-                    destination.execute('UPDATE memory_schema SET version=9 WHERE id=1')
+                if version[0] < 10:
+                    destination.execute('CREATE TABLE IF NOT EXISTS memory_preference_states (tenant_id TEXT NOT NULL, slot_hash TEXT NOT NULL, version INTEGER NOT NULL, payload_enc BLOB NOT NULL, PRIMARY KEY(tenant_id,slot_hash,version))')
+                if version[0] < 11:
+                    destination.execute('CREATE TABLE IF NOT EXISTS memory_preference_frontiers (tenant_id TEXT NOT NULL, slot_hash TEXT NOT NULL, epoch_hash TEXT NOT NULL, payload_enc BLOB, unavailable INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(tenant_id,slot_hash))')
+                    destination.execute('UPDATE memory_schema SET version=11 WHERE id=1')
                 actual = registry.snapshot(destination)
                 if actual['store'] != desired['store'] or actual['principals'] != desired['principals']:
                     raise RegistryError('actor metadata changed or is unavailable')
@@ -325,12 +340,23 @@ def _restore_locked(candidate: Path, registry: RevisionRegistry, output: Path) -
                     raise RegistryError('candidate contains deletion receipts not present in registry')
                 if actual['watermarks'].keys() - desired['watermarks'].keys():
                     raise RegistryError('candidate contains unknown preference watermark')
+                if actual['frontiers'].keys() - desired['frontiers'].keys():
+                    raise RegistryError('candidate contains unknown consent frontier')
+                for identity, value in desired['frontiers'].items():
+                    if actual['frontiers'].get(identity) != value:
+                        tenant,slot=value['tenant'],value['slot']
+                        if tenant not in desired['principals']:
+                            raise RegistryError('frontier actor unavailable')
+                        destination.execute("DELETE FROM memory_keys WHERE tenant_id=? AND entity_kind='preference_frontier' AND entity_id=?",(tenant,slot))
+                        destination.execute('INSERT OR REPLACE INTO memory_preference_frontiers VALUES(?,?,?,NULL,1)',(tenant,slot,value['epoch']))
                 for identity, value in desired['watermarks'].items():
                     if actual['watermarks'].get(identity) != value:
                         tenant, slot = value['tenant'], value['slot']
                         if tenant not in desired['principals']:
                             raise RegistryError('watermark actor unavailable')
                         destination.execute("DELETE FROM memory_keys WHERE tenant_id=? AND entity_kind='preference_watermark' AND entity_id=?", (tenant,slot))
+                        destination.execute("DELETE FROM memory_keys WHERE tenant_id=? AND entity_kind='preference_state' AND entity_id=?", (tenant,slot))
+                        destination.execute('DELETE FROM memory_preference_states WHERE tenant_id=? AND slot_hash=?', (tenant,slot))
                         destination.execute('INSERT OR REPLACE INTO memory_preference_watermarks VALUES(?,?,NULL,1)', (tenant,slot))
                 unavailable_receipts = {receipt for receipt in desired['deletions']
                                         if receipt not in actual['deletions'] or actual['deletions'][receipt].get('unavailable')}

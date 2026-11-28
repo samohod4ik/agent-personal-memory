@@ -62,22 +62,39 @@ def current_claims_on(store, conn, tenant, *, include_auto_core=True):
     return []
 
 
-def _claims(actor, store):
+def _claim_snapshot(actor, store):
+    provided={'items':[],'warnings':[]}
+    provider=getattr(store,'_preference_provider',None)
+    if actor.platform == 'bb' and provider is not None:
+        provided=provider(actor)
     with store._tx() as conn:
-        return current_claims_on(store, conn, store._ensure_principal_on(conn, actor))
+        claims=current_claims_on(store, conn, store._ensure_principal_on(conn, actor))
+    return claims + provided['items'], provided['warnings']
 
 
-def build_core(actor: Actor, *, store: PersonalMemoryStore, char_budget: int = 1200) -> dict:
-    if type(char_budget) is not int or not 0 <= char_budget <= 12000:
-        raise ValidationError("char_budget: 0..12000 required")
+def _claims(actor, store):
+    return _claim_snapshot(actor,store)[0]
+
+
+def _core_from_claims(claims, char_budget, warnings):
     items, lines = [], []
-    for item in _claims(actor, store):
+    for item in claims:
         line = "- " + item["content"].replace("\n", " ")
         if len("\n".join(lines + [line])) <= char_budget:
             items.append(item)
             lines.append(line)
     text = "\n".join(lines)
-    return {"text": text, "items": items, "chars_used": len(text)}
+    result={"text": text, "items": items, "chars_used": len(text)}
+    if warnings:
+        result['warnings']=warnings
+    return result
+
+
+def build_core(actor: Actor, *, store: PersonalMemoryStore, char_budget: int = 1200) -> dict:
+    if type(char_budget) is not int or not 0 <= char_budget <= 12000:
+        raise ValidationError("char_budget: 0..12000 required")
+    claims,warnings=_claim_snapshot(actor,store)
+    return _core_from_claims(claims,char_budget,warnings)
 
 
 def _score(query, text):
@@ -139,9 +156,10 @@ def recall(actor: Actor, *, query: str, store: PersonalMemoryStore, token_budget
         raise ValidationError("query: nonempty string up to 2000 characters required")
     if type(token_budget) is not int or not 1 <= token_budget <= 32000 or type(limit) is not int or not 1 <= limit <= 500:
         raise ValidationError("recall budget: out of range")
-    core = build_core(actor, store=store, char_budget=min(1200, token_budget * 4))
+    claims,warnings = _claim_snapshot(actor,store)
+    core = _core_from_claims(claims,min(1200,token_budget * 4),warnings)
     used = math.ceil(len(core["text"]) / 4)
-    current = {c["claim_id"]: c for c in _claims(actor, store)}
+    current = {c["claim_id"]: c for c in claims}
     ranked = sorted((( _score(query, c["content"]), c) for c in current.values()), key=lambda pair: (-pair[0], pair[1]["claim_id"]))
     candidates = [{**c, "layer": "claim", "score": score} for score, c in ranked if score > 0]
     seeds = {c["claim_id"] for c in candidates[:3]}
@@ -160,6 +178,10 @@ def recall(actor: Actor, *, query: str, store: PersonalMemoryStore, token_budget
         page = query_journal(actor, store=store, limit=500, query=query, include_text=True)
         for event in page["items"]:
             if event["role"] == "user" and event["origin"] == "direct":
+                if actor.platform == 'bb':
+                    verifier=getattr(store,'_journal_owner_verifier',None)
+                    if verifier is None or not verifier(actor,event['source_id'],event['version']):
+                        continue
                 pos = event["text"].casefold().find(query.casefold())
                 start = max(0, pos - 200)
                 excerpt = event["text"][start:start + 800]
@@ -180,12 +202,16 @@ def export_markdown(actor: Actor, *, store: PersonalMemoryStore) -> str:
     """Explicit owner projection; returns text without writing or publishing it."""
     from .consolidation import valid_projections
     lines = ["# Personal memory", "", "## Current facts", ""]
-    for claim in _claims(actor, store):
+    claims,warnings = _claim_snapshot(actor,store)
+    for claim in claims:
         lines += [f"### {claim['claim_id']}", "", "> " + claim["content"].replace("\n", "\n> "), ""]
-        for evidence in evidence_for_claim(actor, claim["claim_id"], store=store):
+        evidence_items=claim['evidence'] if claim.get('virtual_policy') else evidence_for_claim(actor, claim["claim_id"], store=store)
+        for evidence in evidence_items:
             lines.append(f"Source: [[{evidence['source_id']}]] v{evidence['source_version']}, characters {evidence['start']}:{evidence['end']}, {evidence['occurred_at']}")
         lines.append("")
     lines += ["## Period summaries", ""]
     for projection in valid_projections(actor, store=store):
         lines += [f"### {projection['period']} {projection['start']} ({projection['timezone']})", "", "> " + projection["text"].replace("\n", "\n> "), ""]
+    for warning in warnings:
+        lines += [f"> {warning}", ""]
     return "\n".join(lines)

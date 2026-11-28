@@ -45,11 +45,22 @@ class PreferenceWatermarkTests(unittest.TestCase):
         apm.record_turn(self.actor,event_id='old',text='Synthetic retained source.',
                         occurred_at=datetime.now(timezone.utc).isoformat(),policy=apm.CapturePolicy(True),store=self.store)
         with sqlite3.connect(self.data/'personal_memory.db') as conn:
+            conn.execute('DROP TABLE memory_preference_frontiers')
+            conn.execute('DROP TABLE memory_preference_states')
             conn.execute('DROP TABLE memory_preference_watermarks')
             conn.execute('UPDATE memory_schema SET version=8 WHERE id=1')
         reopened=apm.PersonalMemoryStore(self.data,registry_dir=self.registry)
         self.assertIsNotNone(apm.get_journal_event(self.actor,event_id='old',store=reopened))
         self.assertIsNone(read_watermark(self.actor,'reply_length',server_id="srv_one",store=reopened))
+
+    def test_guarded_v9_migration_preserves_existing_watermark(self):
+        advance_watermark(self.actor,'reply_length',100,server_id='srv_one',store=self.store)
+        with sqlite3.connect(self.data/'personal_memory.db') as conn:
+            conn.execute('DROP TABLE memory_preference_frontiers')
+            conn.execute('DROP TABLE memory_preference_states')
+            conn.execute('UPDATE memory_schema SET version=9 WHERE id=1')
+        reopened=apm.PersonalMemoryStore(self.data,registry_dir=self.registry)
+        self.assertEqual(read_watermark(self.actor,'reply_length',server_id='srv_one',store=reopened),100)
 
     def test_restore_missing_new_watermark_marks_only_that_axis_unavailable(self):
         advance_watermark(self.actor,'test_report',10,server_id="srv_one",store=self.store)

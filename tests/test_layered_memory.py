@@ -396,6 +396,16 @@ class LayeredMemoryTests(unittest.TestCase):
                 self.assertIn('tea', result['core']['text'])
                 self.assertTrue(result['personal']['items'])
 
+    def test_verified_provider_is_shared_by_core_recall_and_export(self):
+        actor=apm.Actor('bb','provider-owner')
+        item={'claim_id':'policy-test','version':1,'claim_kind':'preference','state':'confirmed',
+              'content':'Synthetic preference for tea.','created_at':NOW,'evidence':[], 'virtual_policy':True}
+        self.store._preference_provider=lambda requested: {'items':[item] if requested == actor else [],'warnings':[]}
+        self.assertIn('Synthetic preference',apm.build_core(actor,store=self.store)['text'])
+        self.assertTrue(any('Synthetic preference' in row['content'] for row in apm.recall(actor,query='tea',store=self.store)['items']))
+        self.assertIn('Synthetic preference',apm.export_markdown(actor,store=self.store))
+        self.assertEqual(apm.build_core(BOB,store=self.store)['items'],[])
+
     def test_period_boundaries_hierarchy_and_pending_progress(self):
         self.fact()
         self.event("Boundary event.", "boundary", occurred_at="2026-09-30T21:00:00Z")
@@ -546,7 +556,7 @@ class LayeredMemoryTests(unittest.TestCase):
         reopened = apm.PersonalMemoryStore(self.tmp.name)
         self.assertEqual(reopened.get_source(ALICE, event["source_id"])["snapshot"], b"A very unique private memory phrase.")
         with closing(reopened._connect()) as conn:
-            self.assertEqual(conn.execute("SELECT version FROM memory_schema").fetchone()[0], 9)
+            self.assertEqual(conn.execute("SELECT version FROM memory_schema").fetchone()[0], 11)
 
 
 if __name__ == "__main__":

@@ -60,7 +60,7 @@ from .validation import (
 
 logger = logging.getLogger("plugins.personal-memory")
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 11
 
 _CREATE_SCHEMA_SQL = (
     """
@@ -559,6 +559,14 @@ class PersonalMemoryStore:
                     conn.execute("""CREATE TABLE IF NOT EXISTS memory_preference_watermarks (
                         tenant_id TEXT NOT NULL, slot_hash TEXT NOT NULL, payload_enc BLOB,
                         unavailable INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(tenant_id,slot_hash))""")
+                if current < 10:
+                    conn.execute("""CREATE TABLE IF NOT EXISTS memory_preference_states (
+                        tenant_id TEXT NOT NULL, slot_hash TEXT NOT NULL, version INTEGER NOT NULL,
+                        payload_enc BLOB NOT NULL, PRIMARY KEY(tenant_id,slot_hash,version))""")
+                if current < 11:
+                    conn.execute("""CREATE TABLE IF NOT EXISTS memory_preference_frontiers (
+                        tenant_id TEXT NOT NULL, slot_hash TEXT NOT NULL, epoch_hash TEXT NOT NULL,
+                        payload_enc BLOB, unavailable INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(tenant_id,slot_hash))""")
                 if current < self.SCHEMA_VERSION:
                     conn.execute(
                         "INSERT OR REPLACE INTO memory_schema(id, version) VALUES (1, ?)",
@@ -3154,6 +3162,8 @@ class PersonalMemoryStore:
                     continue
                 self._erase_claim_on(conn, tenant_id=tenant_id, claim_id=claim_id, _redact_sources=_redact_dependents)
         now = utcnow_iso()
+        from .preference_decisions import erase_dependent_decisions_on
+        erase_dependent_decisions_on(self, conn, tenant_id, source_id)
         from .owner_attestation import destroy_owner_attestations_on
         destroy_owner_attestations_on(self, conn, tenant_id, source_id, now)
         self._destroy_source_blobs(conn, tenant_id=tenant_id, source_id=source_id)

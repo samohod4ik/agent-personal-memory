@@ -26,7 +26,7 @@ def _read_on(store, conn, tenant, slot, server_id):
     try:
         payload = json.loads(value)
         if (not isinstance(payload, dict) or set(payload) != {'server_id','order'}
-                or payload['server_id'] != server_id or type(payload['order']) is not int or payload['order'] < 1):
+                or payload['server_id'] != server_id or type(payload['order']) is not int or payload['order'] < 0):
             raise ValueError()
         return payload['order']
     except (ValueError, TypeError, KeyError):
@@ -52,13 +52,21 @@ def advance_watermark(actor, axis, trusted_order, *, server_id, store):
         raise ValueError('trusted server identity required')
     with store._tx() as conn:
         tenant=store._ensure_principal_on(conn,actor); slot=_slot(store,tenant,axis)
-        old=_read_on(store,conn,tenant,slot,server_id)
-        if old is not None and trusted_order <= old:
-            return old
-        value=json.dumps({'server_id':server_id,'order':trusted_order},separators=(',',':')).encode('utf-8')
-        wrapped, blob=encrypt_record(store._kek,value,tenant_id=tenant,
-                                     entity_kind='preference_watermark',entity_id=slot,version=1)
-        conn.execute("DELETE FROM memory_keys WHERE tenant_id=? AND entity_kind='preference_watermark' AND entity_id=?",(tenant,slot))
-        store._put_record_dek(conn,tenant_id=tenant,entity_kind='preference_watermark',entity_id=slot,version=1,wrapped_dek=wrapped,now=utcnow_iso())
-        conn.execute('INSERT OR REPLACE INTO memory_preference_watermarks VALUES(?,?,?,0)',(tenant,slot,blob))
-        return trusted_order
+        return _advance_on(store,conn,tenant,slot,server_id,trusted_order)
+
+
+def _advance_on(store, conn, tenant, slot, server_id, trusted_order):
+    old=_read_on(store,conn,tenant,slot,server_id)
+    if old is not None and trusted_order <= old:
+        return old
+    _write_on(store,conn,tenant,slot,server_id,trusted_order)
+    return trusted_order
+
+
+def _write_on(store, conn, tenant, slot, server_id, trusted_order):
+    value=json.dumps({'server_id':server_id,'order':trusted_order},separators=(',',':')).encode('utf-8')
+    wrapped, blob=encrypt_record(store._kek,value,tenant_id=tenant,
+                                 entity_kind='preference_watermark',entity_id=slot,version=1)
+    conn.execute("DELETE FROM memory_keys WHERE tenant_id=? AND entity_kind='preference_watermark' AND entity_id=?",(tenant,slot))
+    store._put_record_dek(conn,tenant_id=tenant,entity_kind='preference_watermark',entity_id=slot,version=1,wrapped_dek=wrapped,now=utcnow_iso())
+    conn.execute('INSERT OR REPLACE INTO memory_preference_watermarks VALUES(?,?,?,0)',(tenant,slot,blob))
