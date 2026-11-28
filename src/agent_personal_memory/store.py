@@ -60,7 +60,7 @@ from .validation import (
 
 logger = logging.getLogger("plugins.personal-memory")
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 _CREATE_SCHEMA_SQL = (
     """
@@ -551,6 +551,14 @@ class PersonalMemoryStore:
                         tenant_id TEXT NOT NULL, source_id TEXT NOT NULL, version INTEGER NOT NULL,
                         payload_enc BLOB NOT NULL, PRIMARY KEY(tenant_id,source_id,version),
                         FOREIGN KEY(source_id) REFERENCES memory_sources(id))""")
+                if current < 9:
+                    conn.execute("""CREATE TABLE IF NOT EXISTS memory_owner_attestations (
+                        tenant_id TEXT NOT NULL, source_id TEXT NOT NULL, version INTEGER NOT NULL,
+                        payload_enc BLOB NOT NULL, PRIMARY KEY(tenant_id,source_id,version),
+                        FOREIGN KEY(source_id) REFERENCES memory_sources(id))""")
+                    conn.execute("""CREATE TABLE IF NOT EXISTS memory_preference_watermarks (
+                        tenant_id TEXT NOT NULL, slot_hash TEXT NOT NULL, payload_enc BLOB,
+                        unavailable INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(tenant_id,slot_hash))""")
                 if current < self.SCHEMA_VERSION:
                     conn.execute(
                         "INSERT OR REPLACE INTO memory_schema(id, version) VALUES (1, ?)",

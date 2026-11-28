@@ -12,10 +12,11 @@ from .types import Actor
 
 
 def _valid_proof(proof, text, metadata, occurred_at, event_hash, tenant, store):
-    if not isinstance(proof, dict) or set(proof) - {'server_id','source_event_id','sequence','text_sha256','created_at_ms','task','preference_revoke'}:
+    if not isinstance(proof, dict) or set(proof) - {'server_id','source_event_id','sequence','text_sha256','created_at_ms','ingress_order','task','preference_revoke'}:
         return False
     if (not all(isinstance(proof.get(k), str) and 0 < len(proof[k]) <= 256 for k in ('server_id','source_event_id'))
             or type(proof.get('sequence')) is not int or proof['sequence'] < 1
+            or type(proof.get('ingress_order')) is not int or proof['ingress_order'] < 1
             or type(proof.get('created_at_ms')) is not int or proof['created_at_ms'] < 0
             or proof.get('text_sha256') != hashlib.sha256(text).hexdigest()
             or proof['created_at_ms']//1000 != int(stamp(occurred_at).timestamp())

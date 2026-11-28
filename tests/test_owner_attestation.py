@@ -16,7 +16,7 @@ class OwnerAttestationTests(TestCase):
         self.item=apm.record_turn(self.actor,event_id='bb-thr_test-thr_test:user-seed:5',text=self.text,
             occurred_at=self.occurred,session_id='thr_test',store=self.store,policy=apm.CapturePolicy(True))
         self.proof={'server_id':'srv_test','source_event_id':'evt_test','sequence':5,
-                    'text_sha256':hashlib.sha256(self.text.encode()).hexdigest(),'created_at_ms':int(self.time.timestamp()*1000)}
+                    'text_sha256':hashlib.sha256(self.text.encode()).hexdigest(),'created_at_ms':int(self.time.timestamp()*1000),'ingress_order':1}
     def test_attestation_is_version_bound_idempotent_and_encrypted(self):
         self.assertTrue(attach_owner_attestation(self.actor,self.item['source_id'],self.item['version'],self.proof,store=self.store))
         self.assertTrue(attach_owner_attestation(self.actor,self.item['source_id'],self.item['version'],self.proof,store=self.store))

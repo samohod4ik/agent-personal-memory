@@ -69,3 +69,11 @@ class PreferencePolicyTests(TestCase):
         self.assertEqual(decide_preference('reply_length','brief',votes,prior_decided_at=10),'brief')
         votes.append(evidence('new2','d','detailed',at=12))
         self.assertEqual(decide_preference('reply_length','brief',votes,prior_decided_at=10),'detailed')
+
+    def test_late_older_revisions_do_not_cross_reset_boundary(self):
+        for axis,value in [('reply_length','brief'),('test_report','command')]:
+            votes=[evidence('old1','a',value,axis=axis,at=9,version=2),
+                   evidence('old2','b',value,axis=axis,at=10)]
+            self.assertIsNone(decide_preference(axis,None,votes,prior_decided_at=10))
+            votes.extend([evidence('new1','c',value,axis=axis,at=11),evidence('new2','d',value,axis=axis,at=12)])
+            self.assertEqual(decide_preference(axis,None,votes,prior_decided_at=10),value)

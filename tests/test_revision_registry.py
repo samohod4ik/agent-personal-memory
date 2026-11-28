@@ -70,7 +70,7 @@ class RevisionRegistryTests(unittest.TestCase):
             occurred_at=when.isoformat().replace('+00:00', 'Z'), session_id='thr_test',
             policy=apm.CapturePolicy(True), store=self.store)
         proof = {'server_id': 'srv_test', 'source_event_id': 'evt_test', 'sequence': 5,
-            'text_sha256': hashlib.sha256(text.encode()).hexdigest(), 'created_at_ms': int(when.timestamp()*1000)}
+            'text_sha256': hashlib.sha256(text.encode()).hexdigest(), 'created_at_ms': int(when.timestamp()*1000), 'ingress_order':1}
         self.assertTrue(attach_owner_attestation(actor, item['source_id'], item['version'], proof, store=self.store))
         with sqlite3.connect(self.data / 'personal_memory.db') as conn:
             conn.execute('DELETE FROM memory_owner_attestations WHERE source_id=?', (item['source_id'],))
@@ -86,7 +86,7 @@ class RevisionRegistryTests(unittest.TestCase):
             occurred_at=when.isoformat().replace('+00:00', 'Z'), session_id='thr_test',
             policy=apm.CapturePolicy(True), store=self.store)
         proof = {'server_id': 'srv_test', 'source_event_id': 'evt_test', 'sequence': 5,
-            'text_sha256': hashlib.sha256(text.encode()).hexdigest(), 'created_at_ms': int(when.timestamp()*1000)}
+            'text_sha256': hashlib.sha256(text.encode()).hexdigest(), 'created_at_ms': int(when.timestamp()*1000), 'ingress_order':1}
         self.assertTrue(attach_owner_attestation(actor, item['source_id'], item['version'], proof, store=self.store))
         snapshot = self.root / 'snapshot'
         shutil.copytree(self.data, snapshot)
