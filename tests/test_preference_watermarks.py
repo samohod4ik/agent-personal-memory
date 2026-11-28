@@ -2,6 +2,7 @@ import shutil
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -36,7 +37,7 @@ class PreferenceWatermarkTests(unittest.TestCase):
 
     def test_tampered_boundary_fails_closed_before_read(self):
         advance_watermark(self.actor,'reply_length',100,server_id="srv_one",store=self.store)
-        with sqlite3.connect(self.data/'personal_memory.db') as conn:
+        with closing(sqlite3.connect(self.data/'personal_memory.db')) as conn, conn:
             conn.execute('DELETE FROM memory_preference_watermarks')
         with self.assertRaises(RegistryError):
             apm.PersonalMemoryStore(self.data,registry_dir=self.registry)
@@ -44,7 +45,7 @@ class PreferenceWatermarkTests(unittest.TestCase):
     def test_guarded_v8_migrates_without_changing_existing_registry_state(self):
         apm.record_turn(self.actor,event_id='old',text='Synthetic retained source.',
                         occurred_at=datetime.now(timezone.utc).isoformat(),policy=apm.CapturePolicy(True),store=self.store)
-        with sqlite3.connect(self.data/'personal_memory.db') as conn:
+        with closing(sqlite3.connect(self.data/'personal_memory.db')) as conn, conn:
             conn.execute('DROP TABLE memory_preference_frontiers')
             conn.execute('DROP TABLE memory_preference_states')
             conn.execute('DROP TABLE memory_preference_watermarks')
@@ -55,7 +56,7 @@ class PreferenceWatermarkTests(unittest.TestCase):
 
     def test_guarded_v9_migration_preserves_existing_watermark(self):
         advance_watermark(self.actor,'reply_length',100,server_id='srv_one',store=self.store)
-        with sqlite3.connect(self.data/'personal_memory.db') as conn:
+        with closing(sqlite3.connect(self.data/'personal_memory.db')) as conn, conn:
             conn.execute('DROP TABLE memory_preference_frontiers')
             conn.execute('DROP TABLE memory_preference_states')
             conn.execute('UPDATE memory_schema SET version=9 WHERE id=1')

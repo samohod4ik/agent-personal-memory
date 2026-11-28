@@ -4,6 +4,7 @@ import hashlib
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -74,7 +75,7 @@ class RevisionRegistryTests(unittest.TestCase):
         proof = {'server_id': 'srv_test', 'source_event_id': 'evt_test', 'sequence': 5,
             'text_sha256': hashlib.sha256(text.encode()).hexdigest(), 'created_at_ms': int(when.timestamp()*1000), 'ingress_order':1}
         self.assertTrue(attach_owner_attestation(actor, item['source_id'], item['version'], proof, store=self.store))
-        with sqlite3.connect(self.data / 'personal_memory.db') as conn:
+        with closing(sqlite3.connect(self.data / 'personal_memory.db')) as conn, conn:
             conn.execute('DELETE FROM memory_owner_attestations WHERE source_id=?', (item['source_id'],))
         with self.assertRaises(RegistryError):
             apm.PersonalMemoryStore(self.data, registry_dir=self.registry)
@@ -141,7 +142,7 @@ class RevisionRegistryTests(unittest.TestCase):
         candidate=self.root/'before-exclusion'; shutil.copytree(self.data,candidate)
         exclude_exact_sources(self.actor,[{'source_id':item['source_id'],'version':item['version'],
             'source_version_id':item['source_version_id'],'content_hash':content_hash_for(b'Synthetic excluded value.')}],store=self.store)
-        with sqlite3.connect(self.data/'personal_memory.db') as conn:
+        with closing(sqlite3.connect(self.data/'personal_memory.db')) as conn, conn:
             for table in ('memory_owner_attestations','memory_preference_watermarks','memory_preference_states','memory_preference_frontiers'):
                 conn.execute(f'DROP TABLE {table}')
             conn.execute('UPDATE memory_schema SET version=8 WHERE id=1')
