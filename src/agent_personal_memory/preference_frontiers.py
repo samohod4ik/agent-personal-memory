@@ -41,9 +41,10 @@ def _write_on(store,conn,tenant,slot,epoch_hash,payload):
     conn.execute('INSERT OR REPLACE INTO memory_preference_frontiers VALUES(?,?,?,?,0)',(tenant,slot,epoch_hash,blob))
 
 
-def begin_frontier(actor, server, epoch, consent_revision, start_order, current_max, *, store):
+def begin_frontier(actor, server, epoch, consent_revision, start_order, current_max, *, store, event_start=0, current_event_max=0):
     _validate(actor,server,epoch,consent_revision)
-    if type(start_order) is not int or type(current_max) is not int or start_order < 0 or start_order != current_max:
+    if (type(start_order) is not int or type(current_max) is not int or start_order < 0 or start_order != current_max
+            or type(event_start) is not int or type(current_event_max) is not int or event_start < 0 or event_start != current_event_max):
         raise ConflictError('new consent must begin at current host boundary')
     with store._tx() as conn:
         tenant=store._ensure_principal_on(conn,actor); slot,epoch_hash=_ids(store,tenant,epoch)
@@ -51,7 +52,7 @@ def begin_frontier(actor, server, epoch, consent_revision, start_order, current_
         if row and row['epoch_hash'] == epoch_hash:
             try: current=_read_on(store,conn,tenant,slot,server,epoch,consent_revision)
             except RegistryError as exc: raise ConflictError('new consent epoch required') from exc
-            if current['start_order'] != start_order:
+            if current['start_order'] != start_order or current.get('event_start',0) != event_start:
                 raise ConflictError('consent epoch cannot be reset')
             return current['order']
         if row and not row['unavailable']:
@@ -60,7 +61,8 @@ def begin_frontier(actor, server, epoch, consent_revision, start_order, current_
                 raise RegistryError('consent frontier key unavailable')
             old=json.loads(decrypt_record(store._kek,wrapped,row['payload_enc'],tenant_id=tenant,
                 entity_kind='preference_frontier',entity_id=slot,version=1))
-            if old.get('server_id') != server or type(old.get('order')) is not int or old['order'] > start_order:
+            if (old.get('server_id') != server or type(old.get('order')) is not int or old['order'] > start_order
+                    or type(old.get('event_start',0)) is not int or old.get('event_start',0) > event_start):
                 raise ConflictError('new consent cannot roll back host frontier')
         for axis in ('reply_length','test_report'):
             watermark_slot=_watermark_slot(store,tenant,axis)
@@ -74,7 +76,7 @@ def begin_frontier(actor, server, epoch, consent_revision, start_order, current_
             if prior is not None and prior > start_order:
                 raise ConflictError('host order precedes previous preference boundary')
             _watermark_write_on(store,conn,tenant,watermark_slot,server,start_order)
-        payload={'server_id':server,'epoch':epoch,'consent_revision':consent_revision,'start_order':start_order,'order':start_order}
+        payload={'server_id':server,'epoch':epoch,'consent_revision':consent_revision,'start_order':start_order,'order':start_order,'event_start':event_start}
         _write_on(store,conn,tenant,slot,epoch_hash,payload)
         return start_order
 

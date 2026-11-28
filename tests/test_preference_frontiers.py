@@ -49,6 +49,13 @@ class PreferenceFrontierTests(unittest.TestCase):
         restored=apm.PersonalMemoryStore(self.data,registry_dir=self.registry)
         with self.assertRaises(RegistryError): read_frontier(self.actor,'srv','epoch-1',1,store=restored)
 
+    def test_epoch_binds_complete_all_event_boundary(self):
+        with self.assertRaises(apm.ConflictError):
+            begin_frontier(self.actor,'srv','epoch-1',1,0,0,store=self.store,event_start=4,current_event_max=5)
+        begin_frontier(self.actor,'srv','epoch-1',1,0,0,store=self.store,event_start=5,current_event_max=5)
+        with self.assertRaises(apm.ConflictError):
+            begin_frontier(self.actor,'srv','epoch-1',1,0,0,store=self.store,event_start=4,current_event_max=4)
+
     def test_forgotten_original_is_detected_without_reopening_text(self):
         from datetime import datetime,timezone
         row=apm.record_turn(self.actor,event_id='synthetic-id',text='Synthetic private original.',

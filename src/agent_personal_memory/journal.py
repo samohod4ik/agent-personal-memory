@@ -133,6 +133,27 @@ def record_turn(actor: Actor, *, event_id: str, text: str, occurred_at: str,
         row = conn.execute("SELECT * FROM memory_journal WHERE tenant_id=? AND event_hash=?", (tenant, event_hash)).fetchone()
         if row and row["redacted"]:
             return {"status": "forgotten"}
+        if row:
+            excluded = conn.execute("SELECT version,source_version_id,content_hash FROM memory_maintenance_exclusions WHERE tenant_id=? AND source_id=?", (tenant, row['source_id'])).fetchone()
+            if excluded:
+                current = store._newest_active_version(conn, tenant, row['source_id'])
+                if (current is None or current['version'] != excluded['version'] or current['id'] != excluded['source_version_id']
+                        or content_hash_for(snapshot) != excluded['content_hash']):
+                    raise ConflictError("excluded source revision changed")
+                _, _, old_metadata = store._decrypt_version(conn, tenant, row['source_id'], current)
+                comparable_metadata = dict(old_metadata)
+                if comparable_metadata.get('whole_owner_turn') == '1' and 'whole_owner_turn' not in metadata:
+                    comparable_metadata.pop('whole_owner_turn')
+                same_metadata = comparable_metadata == metadata
+                if not same_metadata and role == 'assistant' and origin == 'imported' and parent_source_id is None and old_metadata.get('role') == 'assistant' and old_metadata.get('origin') == 'derived':
+                    parent = conn.execute('SELECT version FROM memory_maintenance_exclusions WHERE tenant_id=? AND source_id=?',
+                                          (tenant, old_metadata.get('parent_source_id'))).fetchone()
+                    if parent and str(parent['version']) == old_metadata.get('parent_source_version'):
+                        adjusted = {**comparable_metadata, 'origin': 'imported', 'parent_source_id': '', 'parent_source_version': ''}
+                        same_metadata = adjusted == metadata
+                if not same_metadata or (not preserve_original_occurred_at and row['occurred_at'] != occurred_at):
+                    raise ConflictError("excluded source provenance changed")
+                return {"status": "skipped", "reason": "history_only"}
         if row and preserve_original_occurred_at:
             occurred_at, expires = row["occurred_at"], row["expires_at"]
             if expires <= utcnow_iso():
@@ -156,7 +177,7 @@ def record_turn(actor: Actor, *, event_id: str, text: str, occurred_at: str,
         if expires <= utcnow_iso():
             return {"status": "skipped", "reason": "expired"}
         if parent_source_id is not None:
-            parent = conn.execute("SELECT * FROM memory_journal WHERE tenant_id=? AND source_id=? AND redacted=0 AND expires_at>?", (tenant, parent_source_id, utcnow_iso())).fetchone()
+            parent = conn.execute("SELECT * FROM memory_journal j WHERE tenant_id=? AND source_id=? AND redacted=0 AND expires_at>? AND NOT EXISTS (SELECT 1 FROM memory_maintenance_exclusions x WHERE x.tenant_id=j.tenant_id AND x.source_id=j.source_id)", (tenant, parent_source_id, utcnow_iso())).fetchone()
             active = store._newest_active_version(conn, tenant, parent_source_id) if parent else None
             capture = conn.execute("SELECT generation FROM memory_capture_generation WHERE tenant_id=? AND source_id=?", (tenant, parent_source_id)).fetchone()
             if active is None or active["version"] != parent_source_version or capture is None or capture[0] != generation_on(conn, tenant):
@@ -228,7 +249,7 @@ def get_journal_event(actor: Actor, *, event_id: str, store: PersonalMemoryStore
     with store._tx() as conn:
         tenant = store._ensure_principal_on(conn, actor)
         event_hash = keyed_lookup_hash(derive_lookup_key(store._kek), tenant, "journal", event_id)
-        row = conn.execute("SELECT source_id,occurred_at FROM memory_journal WHERE tenant_id=? AND event_hash=? AND redacted=0 AND expires_at>?", (tenant, event_hash, utcnow_iso())).fetchone()
+        row = conn.execute("SELECT source_id,occurred_at FROM memory_journal j WHERE tenant_id=? AND event_hash=? AND redacted=0 AND expires_at>? AND NOT EXISTS (SELECT 1 FROM memory_maintenance_exclusions x WHERE x.tenant_id=j.tenant_id AND x.source_id=j.source_id)", (tenant, event_hash, utcnow_iso())).fetchone()
         if row is None:
             return None
         active = store._newest_active_version(conn, tenant, row["source_id"])
@@ -246,7 +267,9 @@ def journal_event_status(actor: Actor, event_id: str, *, store: PersonalMemorySt
         event_hash=keyed_lookup_hash(derive_lookup_key(store._kek),tenant,'journal',event_id)
         row=conn.execute('SELECT source_id,redacted,expires_at FROM memory_journal WHERE tenant_id=? AND event_hash=?',(tenant,event_hash)).fetchone()
         if row is None: return {'status':'unknown'}
-        if row['redacted'] or row['expires_at'] <= utcnow_iso(): return {'status':'inactive'}
+        if row['redacted'] or row['expires_at'] <= utcnow_iso() or conn.execute(
+                'SELECT 1 FROM memory_maintenance_exclusions WHERE tenant_id=? AND source_id=?',(tenant,row['source_id'])).fetchone():
+            return {'status':'inactive'}
         active=store._newest_active_version(conn,tenant,row['source_id'])
         if active is None: return {'status':'inactive'}
         return {'status':'active','source_id':row['source_id'],'version':active['version']}

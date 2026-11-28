@@ -186,6 +186,7 @@ class RevisionRegistry:
         capture_generations = grouped('SELECT * FROM memory_capture_generation ORDER BY source_id', 0)
         lineages = grouped('SELECT * FROM memory_source_lineage ORDER BY source_id', 1)
         quarantined = grouped('SELECT * FROM memory_quarantined_sources ORDER BY source_id', 1)
+        exclusions = grouped('SELECT * FROM memory_maintenance_exclusions ORDER BY source_id', 1)
         attestations = grouped('SELECT * FROM memory_owner_attestations ORDER BY source_id,version', 1)
         attestation_keys = grouped("SELECT * FROM memory_keys WHERE entity_kind='owner_attestation' ORDER BY entity_id,version", 3)
         previous_sources = self.entries[-1]['state']['sources'] if self.entries else {}
@@ -198,7 +199,7 @@ class RevisionRegistry:
             kind = (previous_sources.get(sid, {}).get('kind') if deleted is not None else None) or self._mac(['kind', row[2]])
             sources[sid] = {'tenant': tenant, 'revision': max((row[3] for row in versions), default=0),
                             'event': event_hash, 'lookup': lookup, 'kind': kind, 'deleted': deleted is not None,
-                            'digest': self._mac([[_cell(v, self.key) for v in row], versions, journal, source_keys.get(sid, []), lineages.get(sid, []), quarantined.get(sid, []) + attestations.get(sid, []) + attestation_keys.get(sid, []), capture_generations.get(sid, [])])}
+                            'digest': self._mac([[_cell(v, self.key) for v in row], versions, journal, source_keys.get(sid, []), lineages.get(sid, []), quarantined.get(sid, []) + attestations.get(sid, []) + attestation_keys.get(sid, []) + exclusions.get(sid, []), capture_generations.get(sid, [])])}
         claim_versions = grouped('SELECT * FROM memory_claim_versions ORDER BY claim_id,version', 1)
         claim_keys = grouped("SELECT * FROM memory_keys WHERE entity_kind='claim' ORDER BY entity_id,version", 3)
         supports = grouped('SELECT * FROM memory_support ORDER BY claim_id,id', 2)
@@ -318,7 +319,7 @@ def _restore_locked(candidate: Path, registry: RevisionRegistry, output: Path) -
                 if destination.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
                     raise RegistryError('candidate database failed integrity check')
                 version = destination.execute('SELECT version FROM memory_schema WHERE id=1').fetchone()
-                if version is None or version[0] not in (6, 7, 8, 9, 10, 11):
+                if version is None or version[0] not in (6, 7, 8, 9, 10, 11, 12):
                     raise RegistryError('candidate schema requires separate migration')
                 destination.execute('BEGIN IMMEDIATE')
                 if version[0] == 6:
@@ -330,7 +331,9 @@ def _restore_locked(candidate: Path, registry: RevisionRegistry, output: Path) -
                     destination.execute('CREATE TABLE IF NOT EXISTS memory_preference_states (tenant_id TEXT NOT NULL, slot_hash TEXT NOT NULL, version INTEGER NOT NULL, payload_enc BLOB NOT NULL, PRIMARY KEY(tenant_id,slot_hash,version))')
                 if version[0] < 11:
                     destination.execute('CREATE TABLE IF NOT EXISTS memory_preference_frontiers (tenant_id TEXT NOT NULL, slot_hash TEXT NOT NULL, epoch_hash TEXT NOT NULL, payload_enc BLOB, unavailable INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(tenant_id,slot_hash))')
-                    destination.execute('UPDATE memory_schema SET version=11 WHERE id=1')
+                if version[0] < 12:
+                    destination.execute('CREATE TABLE IF NOT EXISTS memory_maintenance_exclusions (tenant_id TEXT NOT NULL, source_id TEXT NOT NULL, version INTEGER NOT NULL, source_version_id TEXT NOT NULL, content_hash TEXT NOT NULL, PRIMARY KEY(tenant_id,source_id), FOREIGN KEY(source_id) REFERENCES memory_sources(id))')
+                    destination.execute('UPDATE memory_schema SET version=12 WHERE id=1')
                 actual = registry.snapshot(destination)
                 if actual['store'] != desired['store'] or actual['principals'] != desired['principals']:
                     raise RegistryError('actor metadata changed or is unavailable')

@@ -60,7 +60,7 @@ from .validation import (
 
 logger = logging.getLogger("plugins.personal-memory")
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 
 _CREATE_SCHEMA_SQL = (
     """
@@ -567,6 +567,11 @@ class PersonalMemoryStore:
                     conn.execute("""CREATE TABLE IF NOT EXISTS memory_preference_frontiers (
                         tenant_id TEXT NOT NULL, slot_hash TEXT NOT NULL, epoch_hash TEXT NOT NULL,
                         payload_enc BLOB, unavailable INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(tenant_id,slot_hash))""")
+                if current < 12:
+                    conn.execute("""CREATE TABLE IF NOT EXISTS memory_maintenance_exclusions (
+                        tenant_id TEXT NOT NULL, source_id TEXT NOT NULL, version INTEGER NOT NULL,
+                        source_version_id TEXT NOT NULL, content_hash TEXT NOT NULL,
+                        PRIMARY KEY(tenant_id,source_id), FOREIGN KEY(source_id) REFERENCES memory_sources(id))""")
                 if current < self.SCHEMA_VERSION:
                     conn.execute(
                         "INSERT OR REPLACE INTO memory_schema(id, version) VALUES (1, ?)",
@@ -3146,6 +3151,7 @@ class PersonalMemoryStore:
         conn.execute("DELETE FROM memory_source_lineage WHERE tenant_id=? AND source_id=?", (tenant_id, source_id))
         purge_projections_on(self, conn, tenant_id, utcnow_iso())
         conn.execute("UPDATE memory_journal SET redacted=1 WHERE tenant_id=? AND source_id=?", (tenant_id, source_id))
+        conn.execute("DELETE FROM memory_maintenance_exclusions WHERE tenant_id=? AND source_id=?", (tenant_id, source_id))
         conn.execute("DELETE FROM memory_relations WHERE tenant_id=? AND source_id=?", (tenant_id, source_id))
         dependents = [
             str(row["claim_id"])

@@ -12,6 +12,8 @@ from unittest.mock import patch
 import agent_personal_memory as apm
 from agent_personal_memory.revision_registry import RegistryError
 from agent_personal_memory.revision_registry import restore_snapshot
+from agent_personal_memory.exclusion_rehearsal import exclude_exact_sources
+from agent_personal_memory.validation import content_hash_for
 
 
 class RevisionRegistryTests(unittest.TestCase):
@@ -133,6 +135,23 @@ class RevisionRegistryTests(unittest.TestCase):
                 self.record('unfinished', 'Synthetic value.')
         with self.assertRaises(RegistryError):
             apm.PersonalMemoryStore(self.data, registry_dir=self.registry)
+
+    def test_exclusion_v8_migrates_into_m3_and_restore_does_not_revive(self):
+        item=self.record('target','Synthetic excluded value.')
+        candidate=self.root/'before-exclusion'; shutil.copytree(self.data,candidate)
+        exclude_exact_sources(self.actor,[{'source_id':item['source_id'],'version':item['version'],
+            'source_version_id':item['source_version_id'],'content_hash':content_hash_for(b'Synthetic excluded value.')}],store=self.store)
+        with sqlite3.connect(self.data/'personal_memory.db') as conn:
+            for table in ('memory_owner_attestations','memory_preference_watermarks','memory_preference_states','memory_preference_frontiers'):
+                conn.execute(f'DROP TABLE {table}')
+            conn.execute('UPDATE memory_schema SET version=8 WHERE id=1')
+        reopened=apm.PersonalMemoryStore(self.data,registry_dir=self.registry)
+        self.assertIsNone(apm.get_journal_event(self.actor,event_id='target',store=reopened))
+        self.assertEqual(apm.record_turn(self.actor,event_id='target',text='Synthetic excluded value.',
+            occurred_at='2026-10-01T00:00:00Z',policy=apm.CapturePolicy(True,3650),store=reopened)['reason'],'history_only')
+        shutil.rmtree(self.data); restore_snapshot(candidate,self.registry,self.data)
+        restored=apm.PersonalMemoryStore(self.data,registry_dir=self.registry)
+        self.assertIsNone(apm.get_journal_event(self.actor,event_id='target',store=restored))
 
     def test_interrupted_ledger_head_update_fails_closed(self):
         with patch.object(self.store._registry, '_write_head', side_effect=OSError('synthetic failure')):
