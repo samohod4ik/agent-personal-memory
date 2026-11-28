@@ -77,7 +77,7 @@ class RevisionRegistry:
         return hmac.new(self.key, _json(value), hashlib.sha256).hexdigest()
 
     @contextmanager
-    def locked(self):
+    def locked(self, *, timeout=30.0):
         """Serialize protected DB transactions and offline recovery."""
         self._check_protected(self.lock_path)
         try:
@@ -86,22 +86,23 @@ class RevisionRegistry:
             raise RegistryError('cannot lock independent registry') from exc
         try:
             try:
-                if os.name == 'posix':
-                    import fcntl
-                    deadline = time.monotonic() + 30
-                    while True:
-                        try:
+                deadline = time.monotonic() + timeout
+                while True:
+                    try:
+                        if os.name == 'posix':
+                            import fcntl
                             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                            break
-                        except BlockingIOError:
-                            if time.monotonic() >= deadline:
-                                raise RegistryError('independent registry lock timed out')
-                            time.sleep(.01)
-                elif os.name == 'nt':
-                    import msvcrt
-                    msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
-                else:
-                    raise RegistryError('independent registry locking unsupported')
+                        elif os.name == 'nt':
+                            import msvcrt
+                            os.lseek(fd,0,os.SEEK_SET)
+                            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                        else:
+                            raise RegistryError('independent registry locking unsupported')
+                        break
+                    except (BlockingIOError,PermissionError):
+                        if time.monotonic() >= deadline:
+                            raise RegistryError('independent registry lock timed out')
+                        time.sleep(min(.01,max(0,deadline-time.monotonic())))
             except OSError as exc:
                 raise RegistryError('cannot lock independent registry') from exc
             try:
@@ -204,12 +205,20 @@ class RevisionRegistry:
         claim_keys = grouped("SELECT * FROM memory_keys WHERE entity_kind='claim' ORDER BY entity_id,version", 3)
         supports = grouped('SELECT * FROM memory_support ORDER BY claim_id,id', 2)
         evidences = grouped('SELECT * FROM memory_evidence ORDER BY claim_id,claim_version,source_id,source_version,span_start', 1)
+        authorizations = grouped('SELECT * FROM memory_claim_authorizations ORDER BY claim_id,claim_version,source_id,source_version', 1)
         claims = {}
         for row in conn.execute('SELECT * FROM memory_claims ORDER BY id').fetchall():
             cid, tenant, deleted = row[0], row[1], row[4]
             versions = claim_versions.get(cid, [])
+            fingerprint = [[_cell(v, self.key) for v in row], versions, claim_keys.get(cid, []), supports.get(cid, []), evidences.get(cid, [])]
+            base_digest=self._mac(fingerprint)
+            if authorizations.get(cid):
+                fingerprint.append(authorizations[cid])
             claims[cid] = {'tenant': tenant, 'revision': max((row[3] for row in versions), default=0),
-                           'deleted': deleted is not None, 'digest': self._mac([[_cell(v, self.key) for v in row], versions, claim_keys.get(cid, []), supports.get(cid, []), evidences.get(cid, [])])}
+                           'deleted': deleted is not None, 'digest': self._mac(fingerprint)}
+            if authorizations.get(cid):
+                claims[cid]['base_digest']=base_digest
+                claims[cid]['authorizations']=sorted(self._mac(auth) for auth in authorizations[cid])
         derived = {}
         watermark_keys = grouped("SELECT * FROM memory_keys WHERE entity_kind='preference_watermark' ORDER BY entity_id,version", 3)
         frontier_keys = grouped("SELECT * FROM memory_keys WHERE entity_kind='preference_frontier' ORDER BY entity_id,version", 3)
@@ -319,7 +328,7 @@ def _restore_locked(candidate: Path, registry: RevisionRegistry, output: Path) -
                 if destination.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
                     raise RegistryError('candidate database failed integrity check')
                 version = destination.execute('SELECT version FROM memory_schema WHERE id=1').fetchone()
-                if version is None or version[0] not in (6, 7, 8, 9, 10, 11, 12):
+                if version is None or version[0] not in (6, 7, 8, 9, 10, 11, 12, 13):
                     raise RegistryError('candidate schema requires separate migration')
                 destination.execute('BEGIN IMMEDIATE')
                 if version[0] == 6:
@@ -334,6 +343,9 @@ def _restore_locked(candidate: Path, registry: RevisionRegistry, output: Path) -
                 if version[0] < 12:
                     destination.execute('CREATE TABLE IF NOT EXISTS memory_maintenance_exclusions (tenant_id TEXT NOT NULL, source_id TEXT NOT NULL, version INTEGER NOT NULL, source_version_id TEXT NOT NULL, content_hash TEXT NOT NULL, PRIMARY KEY(tenant_id,source_id), FOREIGN KEY(source_id) REFERENCES memory_sources(id))')
                     destination.execute('UPDATE memory_schema SET version=12 WHERE id=1')
+                if version[0] < 13:
+                    destination.execute('CREATE TABLE IF NOT EXISTS memory_claim_authorizations (tenant_id TEXT NOT NULL, claim_id TEXT NOT NULL, claim_version INTEGER NOT NULL, source_id TEXT NOT NULL, source_version INTEGER NOT NULL, active INTEGER NOT NULL DEFAULT 1, PRIMARY KEY(tenant_id,claim_id,claim_version,source_id,source_version), FOREIGN KEY(claim_id) REFERENCES memory_claims(id), FOREIGN KEY(source_id) REFERENCES memory_sources(id))')
+                    destination.execute('UPDATE memory_schema SET version=13 WHERE id=1')
                 actual = registry.snapshot(destination)
                 if actual['store'] != desired['store'] or actual['principals'] != desired['principals']:
                     raise RegistryError('actor metadata changed or is unavailable')
@@ -383,13 +395,34 @@ def _restore_locked(candidate: Path, registry: RevisionRegistry, output: Path) -
                     or actual['generations'].get(tenant, 0) != desired['generations'].get(tenant, 0))
                 for sid in affected:
                     affected_claims.update(row[0] for row in destination.execute(
-                        'SELECT claim_id FROM memory_support WHERE source_id=? UNION SELECT claim_id FROM memory_evidence WHERE source_id=?', (sid, sid)))
+                        'SELECT claim_id FROM memory_support WHERE source_id=? UNION SELECT claim_id FROM memory_evidence WHERE source_id=? UNION SELECT claim_id FROM memory_claim_authorizations WHERE source_id=?', (sid, sid, sid)))
+                # Keep a confirmed claim only when its entire non-authorization
+                # basis is unchanged and at least one current authorization is
+                # independently present in both the snapshot and registry.
+                for cid in tuple(affected_claims):
+                    old=actual['claims'].get(cid,{}); new=desired['claims'].get(cid,{})
+                    if not old.get('base_digest') or old.get('base_digest') != new.get('base_digest') or new.get('deleted'):
+                        continue
+                    allowed=set(new.get('authorizations',[])); kept=[]
+                    rows=destination.execute('SELECT * FROM memory_claim_authorizations WHERE claim_id=?',(cid,)).fetchall()
+                    for authorization in rows:
+                        sid=authorization[3]
+                        digest=registry._mac([_cell(value,registry.key) for value in authorization])
+                        current=destination.execute('SELECT 1 FROM memory_journal WHERE tenant_id=? AND source_id=? AND redacted=0 AND expires_at>?',
+                                                    (authorization[0],sid,now)).fetchone()
+                        if authorization[5] == 1 and digest in allowed and sid not in affected and sid not in missing and current:
+                            kept.append(authorization)
+                        else:
+                            destination.execute('DELETE FROM memory_claim_authorizations WHERE tenant_id=? AND claim_id=? AND claim_version=? AND source_id=? AND source_version=?',authorization[:5])
+                    if kept:
+                        affected_claims.remove(cid)
                 for cid in affected_claims:
                     destination.execute("UPDATE memory_claim_versions SET state='deleted',content_enc=NULL,explanation_enc=NULL WHERE claim_id=?", (cid,))
                     destination.execute("DELETE FROM memory_keys WHERE entity_kind='claim' AND entity_id=?", (cid,))
                     destination.execute('UPDATE memory_claims SET deleted_at=? WHERE id=?', (now, cid))
                     destination.execute('DELETE FROM memory_support WHERE claim_id=?', (cid,))
                     destination.execute('DELETE FROM memory_evidence WHERE claim_id=?', (cid,))
+                    destination.execute('DELETE FROM memory_claim_authorizations WHERE claim_id=?', (cid,))
                 for sid in affected:
                     destination.execute("UPDATE memory_source_versions SET snapshot_enc=NULL,locator_enc=NULL,metadata_enc=NULL,content_hash='',deletion_state='deleted' WHERE source_id=?", (sid,))
                     destination.execute("DELETE FROM memory_keys WHERE entity_kind IN ('source','owner_attestation') AND entity_id=?", (sid,))

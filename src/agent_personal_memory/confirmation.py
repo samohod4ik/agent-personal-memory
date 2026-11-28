@@ -556,6 +556,11 @@ def _canonical_preview_text(record: DeleteRequest, nonce: str) -> str:
             lines.append(f"Также будут удалены все созданные ответы и результаты инструментов: {record.impact.generated_count}; связанных записей происхождения: {record.impact.lineage_count}. Связанные производные записи также могут быть удалены.")
         else:
             lines.append(f"This also removes all {record.impact.generated_count} generated assistant responses and tool results; {record.impact.lineage_count} lineage links exist. Related derived records may also be removed.")
+        if record.impact.confirmation_sources:
+            if lang == 'ru':
+                lines.append(f"Будут затронуты команды подтверждения: {record.impact.confirmation_sources}; из них изменены: {record.impact.confirmation_changed}. При неоднозначной правке изменённый текст может быть скрыт или удалён по действующей политике диапазонов. Непроверяемых команд: {record.impact.confirmation_unavailable}; пока они есть, удаление не выполнится.")
+            else:
+                lines.append(f"Confirmation commands affected: {record.impact.confirmation_sources}; edited: {record.impact.confirmation_changed}. Ambiguous edits may hide or remove changed text under the existing span policy. Unverifiable commands: {record.impact.confirmation_unavailable}; deletion is blocked while any remain.")
     confirm = f"/{MEMORY_CONFIRM_COMMAND.replace('-', '_')} {nonce}"
     cancel = f"/{MEMORY_CANCEL_COMMAND.replace('-', '_')} {record.request_id}"
     if lang == "ru":

@@ -13,6 +13,27 @@ NOW = "2026-10-01T10:00:00Z"
 
 
 class DreamingTests(unittest.TestCase):
+    def test_verified_publication_guard_runs_after_model_and_blocks_stale_commit(self):
+        from contextlib import contextmanager
+        calls=[]; guard_active=False
+        @contextmanager
+        def guard():
+            nonlocal guard_active
+            guard_active=True
+            try:
+                self.assertEqual(calls,['model'])
+                raise RuntimeError('synthetic revision changed')
+                yield
+            finally: guard_active=False
+        def adapter(_request):
+            self.assertFalse(guard_active); calls.append('model')
+            return {'selected_claim_ids':[],'usage':{'input_tokens':1,'output_tokens':1}}
+        with self.store.verified_claim_scope(set(),publication_guard=guard):
+            with self.assertRaisesRegex(RuntimeError,'revision changed'):
+                self.run_period(adapter,budget=apm.ConsolidationBudget(max_input_tokens=65536,max_output_tokens=65536))
+        with self.store._tx() as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM memory_projections WHERE period='day'").fetchone()[0],0)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.store = apm.PersonalMemoryStore(self.temp.name)

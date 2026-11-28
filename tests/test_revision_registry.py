@@ -18,6 +18,66 @@ from agent_personal_memory.validation import content_hash_for
 
 
 class RevisionRegistryTests(unittest.TestCase):
+    def test_registry_lock_obeys_transaction_deadline_across_processes(self):
+        import subprocess,sys,time
+        script='''import os,sys\nf=open(sys.argv[1],"r+b",buffering=0)\nif os.name=="nt":\n import msvcrt; msvcrt.locking(f.fileno(),msvcrt.LK_NBLCK,1)\nelse:\n import fcntl; fcntl.flock(f.fileno(),fcntl.LOCK_EX)\nprint("locked",flush=True)\nsys.stdin.read(1)\n'''
+        child=subprocess.Popen([sys.executable,'-c',script,str(self.store._registry.lock_path)],
+            stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+        try:
+            self.assertEqual(child.stdout.readline().strip(),'locked')
+            started=time.monotonic()
+            with self.assertRaises((RegistryError,TimeoutError)):
+                with self.store.transaction_deadline(started+.15):
+                    apm.query_claims(self.actor,store=self.store)
+            self.assertLess(time.monotonic()-started,.8)
+        finally:
+            child.stdin.write('x'); child.stdin.flush(); child.communicate(timeout=3)
+        self.assertEqual(apm.query_claims(self.actor,store=self.store),[])
+
+    def test_sqlite_write_lock_obeys_transaction_deadline_across_processes(self):
+        import subprocess,sys,time
+        script='import sqlite3,sys\nc=sqlite3.connect(sys.argv[1]);c.execute("BEGIN IMMEDIATE");print("locked",flush=True);sys.stdin.read(1)\n'
+        child=subprocess.Popen([sys.executable,'-c',script,str(self.store.db_path)],
+            stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+        try:
+            self.assertEqual(child.stdout.readline().strip(),'locked')
+            started=time.monotonic()
+            with self.assertRaises((sqlite3.OperationalError,TimeoutError)):
+                with self.store.transaction_deadline(started+.15):
+                    apm.query_claims(self.actor,store=self.store)
+            self.assertLess(time.monotonic()-started,.8)
+        finally:
+            child.stdin.write('x'); child.stdin.flush(); child.communicate(timeout=3)
+        self.assertEqual(apm.query_claims(self.actor,store=self.store),[])
+
+    def test_restore_keeps_independent_owner_authorization_after_forget(self):
+        from agent_personal_memory.owner_attestation import attach_owner_attestation
+        from agent_personal_memory.claim_authorization import confirmation_command
+        actor=apm.Actor('bb','restore-synthetic'); now=datetime.now(timezone.utc).replace(microsecond=0)
+        source=apm.record_turn(actor,event_id='base',text='synthetic preference',occurred_at=now.isoformat(),
+                               policy=apm.CapturePolicy(True),store=self.store)
+        claim=self.store.create_candidate(actor,claim_kind='preference',content=b'synthetic preference',confidence=.8,
+            explanation='',sensitivity='normal',source_ids=[source['source_id']],expires_at='2099-01-01T00:00:00Z')['claim_id']
+        events=[]
+        for seq in (1,2):
+            text=confirmation_command(claim,seq); identity=f'bb-thr_test-thr_test:user-seed:{seq}'
+            item=apm.record_turn(actor,event_id=identity,text=text,occurred_at=now.isoformat(),session_id='thr_test',
+                                 policy=apm.CapturePolicy(True),store=self.store)
+            proof={'server_id':'srv','source_event_id':f'event{seq}','sequence':seq,'ingress_order':seq,
+                'text_sha256':hashlib.sha256(text.encode()).hexdigest(),'created_at_ms':int(now.timestamp()*1000)}
+            self.assertTrue(attach_owner_attestation(actor,item['source_id'],item['version'],proof,store=self.store))
+            self.store.confirm_claim(actor,claim,expected_version=seq,owner_event=(item['source_id'],item['version']))
+            events.append(item)
+        candidate=self.root/'two-authorizations'; shutil.copytree(self.data,candidate)
+        self.store.erase_source(actor,events[0]['source_id'])
+        shutil.rmtree(self.data); restore_snapshot(candidate,self.registry,self.data)
+        restored=apm.PersonalMemoryStore(self.data,registry_dir=self.registry)
+        items=apm.query_claims(actor,states=['confirmed'],include_content=True,store=restored)
+        self.assertFalse(any(item['claim_id']==claim for item in items))  # no live verifier
+        with restored._tx() as conn:
+            self.assertEqual(conn.execute('SELECT state FROM memory_claim_versions WHERE claim_id=? ORDER BY version DESC LIMIT 1',(claim,)).fetchone()[0],'confirmed')
+            self.assertEqual(conn.execute('SELECT count(*) FROM memory_claim_authorizations WHERE claim_id=?',(claim,)).fetchone()[0],1)
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

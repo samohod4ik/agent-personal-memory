@@ -33,6 +33,7 @@ def _visible_claim(
     now = utcnow_iso()
     if (
         newest is None
+        or (newest is not None and not memory._claim_authorization_visible_on(conn,tenant_id,claim_id,newest['version']))
         or str(newest["state"]) == MemoryState.DELETED
         or str(newest["sensitivity"]) == "restricted"
         or (

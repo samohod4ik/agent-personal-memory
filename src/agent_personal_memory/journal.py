@@ -201,6 +201,7 @@ def record_turn(actor: Actor, *, event_id: str, text: str, occurred_at: str,
             if row["envelope_hash"] == envelope:
                 return {"status": "replayed", "source_id": sid, "version": old["version"], "source_version_id": old["id"]}
             version = old["version"] + 1
+            invalidate_claim_authorizations_on(store,conn,tenant,sid)
             quarantine_generated_on(store, conn, tenant, sid)
             # Original event edits revoke dependent facts immediately. Keep their
             # version history but remove them from current retrieval and FTS.
@@ -301,6 +302,41 @@ def erase_derived_sources_on(store, conn, tenant, source_id):
     conn.execute("DELETE FROM memory_source_lineage WHERE tenant_id=? AND parent_source_id=?", (tenant, source_id))
     for child in children:
         store._erase_source_on(conn, tenant_id=tenant, source_id=child, _cascade_derived=False)
+
+
+def invalidate_claim_authorizations_on(store, conn, tenant, source_id, *, purge=False):
+    """Withdraw event-bound confirmation while preserving the original candidate."""
+    from .fts_index import delete_claim_fts_rows
+    from .lifecycle import MemoryState
+    rows=conn.execute('SELECT DISTINCT claim_id,claim_version FROM memory_claim_authorizations WHERE tenant_id=? AND source_id=?',
+        (tenant,source_id)).fetchall()
+    if purge:
+        conn.execute('DELETE FROM memory_claim_authorizations WHERE tenant_id=? AND source_id=?',(tenant,source_id))
+    else:
+        conn.execute('UPDATE memory_claim_authorizations SET active=0 WHERE tenant_id=? AND source_id=?',(tenant,source_id))
+    for row in rows:
+        claim=row['claim_id']; latest=store._newest_claim_version(conn,tenant,claim)
+        if not latest or latest['state']!='confirmed' or latest['version']!=row['claim_version']:
+            continue
+        if conn.execute('''SELECT 1 FROM memory_claim_authorizations a
+            JOIN memory_sources s ON s.tenant_id=a.tenant_id AND s.id=a.source_id
+            JOIN memory_journal j ON j.tenant_id=a.tenant_id AND j.source_id=a.source_id
+            JOIN memory_owner_attestations p ON p.tenant_id=a.tenant_id AND p.source_id=a.source_id AND p.version=a.source_version
+            WHERE a.tenant_id=? AND a.claim_id=? AND a.claim_version=? AND a.source_id<>? AND a.active=1 AND s.deleted_at IS NULL
+            AND j.redacted=0 AND j.expires_at>? AND a.source_version=(SELECT MAX(v.version) FROM memory_source_versions v WHERE v.tenant_id=a.tenant_id AND v.source_id=a.source_id)
+            LIMIT 1''',(tenant,claim,row['claim_version'],source_id,utcnow_iso())).fetchone():
+            continue
+        content,explanation=store._decrypt_claim_fields(conn,tenant_id=tenant,claim_id=claim,version_row=latest)
+        now=utcnow_iso(); version=latest['version']+1
+        previous=conn.execute('SELECT expires_at FROM memory_claim_versions WHERE tenant_id=? AND id=?',
+                              (tenant,latest['supersedes_id'])).fetchone()
+        conn.execute("UPDATE memory_claim_versions SET state='superseded' WHERE id=?",(latest['id'],))
+        store._insert_claim_version(conn,tenant_id=tenant,claim_id=claim,version=version,state=MemoryState.CANDIDATE,
+            sensitivity=latest['sensitivity'],content=content,confidence=latest['confidence'],explanation=explanation,
+            valid_from=latest['valid_from'],valid_to=latest['valid_to'],expires_at=previous['expires_at'] if previous else latest['expires_at'],
+            supersedes_id=latest['id'],now=now,change_reason='authorization_withdrawn')
+        copy_evidence_on(conn,tenant,claim,latest['version'],version)
+        delete_claim_fts_rows(conn,tenant_id=tenant,claim_id=claim)
 
 
 def quarantine_generated_on(store, conn, tenant, source_id):
@@ -525,12 +561,12 @@ def copy_evidence_on(conn, tenant, claim_id, previous, current):
                     FROM memory_evidence WHERE tenant_id=? AND claim_id=? AND claim_version=?""", (current, tenant, claim_id, previous))
 
 
-def erase_evidence_on(store, conn, tenant, claim_id, now):
+def erase_evidence_on(store, conn, tenant, claim_id, now, *, extra_spans=()):
     """Forget exact spans across retained originals; preserve non-overlapping data."""
     # Legacy claims can have source support without span records. Their content
     # may still have appeared in a generated response, so purge those too.
     erase_derived_sources_on(store, conn, tenant, "")
-    rows = conn.execute("SELECT * FROM memory_evidence WHERE tenant_id=? AND claim_id=?", (tenant, claim_id)).fetchall()
+    rows = conn.execute("SELECT * FROM memory_evidence WHERE tenant_id=? AND claim_id=?", (tenant, claim_id)).fetchall() + list(extra_spans)
     affected_claims = set()
     by_source = {}
     for row in rows:

@@ -54,7 +54,8 @@ def _source_on(store, conn, tenant, source_id, version):
         JOIN memory_source_versions v ON v.source_id=s.id AND v.tenant_id=s.tenant_id
         WHERE j.tenant_id=? AND j.source_id=? AND j.redacted=0 AND j.expires_at>? AND s.deleted_at IS NULL
         AND v.version=? AND v.deletion_state='active' AND v.version=(SELECT MAX(x.version) FROM memory_source_versions x WHERE x.source_id=s.id)
-        AND NOT EXISTS (SELECT 1 FROM memory_quarantined_sources q WHERE q.tenant_id=j.tenant_id AND q.source_id=j.source_id)''',
+        AND NOT EXISTS (SELECT 1 FROM memory_quarantined_sources q WHERE q.tenant_id=j.tenant_id AND q.source_id=j.source_id)
+        AND NOT EXISTS (SELECT 1 FROM memory_maintenance_exclusions x WHERE x.tenant_id=j.tenant_id AND x.source_id=j.source_id)''',
         (tenant, source_id, utcnow_iso(), version)).fetchone()
     if not row:
         return None

@@ -149,6 +149,13 @@ def query_claims(
                     "AND (v.expires_at IS NULL OR v.expires_at > ?)"
                 )
                 params: list[object] = [tenant_id, now]
+                allowed=getattr(memory._authorization_read_scope,'allowed',None) or ()
+                permitted=' OR '.join('(c.id=? AND v.version=?)' for _ in allowed)
+                sql += " AND (v.state<>'confirmed' OR NOT EXISTS (SELECT 1 FROM memory_claim_authorizations a WHERE a.tenant_id=c.tenant_id AND a.claim_id=c.id)"
+                if permitted:
+                    sql += ' OR '+permitted
+                    for claim,version in sorted(allowed): params.extend((claim,version))
+                sql += ')'
                 if actor.platform == "bb":
                     # Historical BB auto policy predates owner provenance.
                     sql += " AND (v.change_reason IS NULL OR v.change_reason <> ?)"
@@ -312,6 +319,7 @@ def get_authorized_claim(
         if (
             row is None
             or newest is None
+            or (newest is not None and not memory._claim_authorization_visible_on(conn,tenant_id,claim_id,newest['version']))
             or str(newest["state"]) == MemoryState.DELETED
             or str(newest["sensitivity"]) == "restricted"
             or (

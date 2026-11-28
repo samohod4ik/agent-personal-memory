@@ -25,6 +25,8 @@ def current_claims_on(store, conn, tenant, *, include_auto_core=True):
     out, automatic = [], []
     principal = conn.execute("SELECT platform FROM memory_principals WHERE id=?", (tenant,)).fetchone()
     for row in rows:
+        if not store._claim_authorization_visible_on(conn,tenant,row['claim_id'],row['version']):
+            continue
         is_auto = row["change_reason"] == REPLY_LENGTH_POLICY
         if is_auto and principal and principal['platform'] == 'bb':
             # Legacy BB protocol signals were not host-authenticated owner

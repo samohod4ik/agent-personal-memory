@@ -9,6 +9,7 @@ import logging
 import os
 import sqlite3
 import threading
+import time
 import uuid
 from collections import defaultdict
 from contextlib import contextmanager, nullcontext
@@ -60,7 +61,7 @@ from .validation import (
 
 logger = logging.getLogger("plugins.personal-memory")
 
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 
 _CREATE_SCHEMA_SQL = (
     """
@@ -407,6 +408,9 @@ class ErasureImpact:
     generated_count: int
     lineage_count: int
     fingerprint: str
+    confirmation_sources: int = 0
+    confirmation_changed: int = 0
+    confirmation_unavailable: int = 0
 
 
 class PersonalMemoryStore:
@@ -439,6 +443,7 @@ class PersonalMemoryStore:
             self._registry.store_marker = self._registry._mac(['store-key', self._kek.hex()])
             self._registry.location_marker = self._registry._mac(['store-location', str(self.data_dir.resolve())])
         self._lock = threading.RLock()
+        self._authorization_read_scope = threading.local()
         with self._registry.locked() if self._registry else nullcontext():
             self._init_db()
             if not self._registry:
@@ -474,44 +479,96 @@ class PersonalMemoryStore:
                 finally:
                     conn.close()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), timeout=30, isolation_level=None)
+    @contextmanager
+    def verified_claim_scope(self, allowed: set[tuple[str, int]], publication_guard=None):
+        """Limit event-bound current claims to a host-verified read snapshot."""
+        previous=getattr(self._authorization_read_scope,'allowed',None)
+        previous_guard=getattr(self._authorization_read_scope,'publication_guard',None)
+        self._authorization_read_scope.allowed=frozenset(allowed)
+        self._authorization_read_scope.publication_guard=publication_guard
+        try:
+            yield
+        finally:
+            self._authorization_read_scope.allowed=previous
+            self._authorization_read_scope.publication_guard=previous_guard
+
+    def publication_guard(self):
+        guard=getattr(self._authorization_read_scope,'publication_guard',None)
+        return guard() if guard is not None else nullcontext()
+
+    @contextmanager
+    def transaction_deadline(self, deadline: float):
+        previous=getattr(self._authorization_read_scope,'deadline',None)
+        self._authorization_read_scope.deadline=min(previous,deadline) if previous is not None else deadline
+        try:
+            yield
+        finally:
+            self._authorization_read_scope.deadline=previous
+
+    def _transaction_remaining(self):
+        deadline=getattr(self._authorization_read_scope,'deadline',None)
+        if deadline is None: return None
+        remaining=deadline-time.monotonic()
+        if remaining <= 0: raise TimeoutError('memory transaction deadline exceeded')
+        return min(30.0,remaining)
+
+    def _claim_authorization_visible_on(self, conn, tenant, claim, version):
+        bound=conn.execute('''SELECT 1 FROM memory_claim_authorizations a JOIN memory_claim_versions v
+            ON v.tenant_id=a.tenant_id AND v.claim_id=a.claim_id
+            WHERE a.tenant_id=? AND a.claim_id=? AND v.version=? AND v.state='confirmed' LIMIT 1''',
+                           (tenant,claim,version)).fetchone()
+        allowed=getattr(self._authorization_read_scope,'allowed',None)
+        return not bound or (allowed is not None and (claim,version) in allowed)
+
+    def _connect(self, timeout: float = 30) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=timeout, isolation_level=None)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA journal_mode = WAL")
         if self._registry:
             conn.execute("PRAGMA synchronous = FULL")
-        conn.execute("PRAGMA busy_timeout = 30000")
+        conn.execute(f"PRAGMA busy_timeout = {max(1,int(timeout*1000))}")
         conn.execute("PRAGMA secure_delete = ON")
         return conn
 
     @contextmanager
     def _tx(self) -> Iterator[sqlite3.Connection]:
-        with self._lock, (self._registry.locked() if self._registry else nullcontext()):
-            conn = self._connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                if self._registry:
-                    from .revision_registry import RegistryError
-                    binding = conn.execute("SELECT store_marker FROM memory_registry_binding").fetchall()
-                    if len(binding) != 1 or binding[0][0] != self._registry.store_marker:
-                        raise RegistryError('store registry binding changed')
-                    self._registry.check(conn)
-                yield conn
-                if self._registry:
-                    binding = conn.execute("SELECT store_marker FROM memory_registry_binding").fetchall()
-                    if len(binding) != 1 or binding[0][0] != self._registry.store_marker:
-                        raise RegistryError('store registry binding changed')
-                    self._registry.append(self._registry.snapshot(conn))
-                conn.execute("COMMIT")
-            except Exception:
+        remaining=self._transaction_remaining()
+        acquired=self._lock.acquire() if remaining is None else self._lock.acquire(timeout=remaining)
+        if not acquired:
+            raise TimeoutError('memory transaction lock timed out')
+        try:
+            remaining=self._transaction_remaining()
+            with self._registry.locked(timeout=remaining if remaining is not None else 30) if self._registry else nullcontext():
+                remaining=self._transaction_remaining()
+                conn = self._connect(timeout=remaining if remaining is not None else 30)
                 try:
-                    conn.execute("ROLLBACK")
-                except sqlite3.Error:
-                    pass
-                raise
-            finally:
-                conn.close()
+                    conn.execute("BEGIN IMMEDIATE")
+                    if self._registry:
+                        from .revision_registry import RegistryError
+                        binding = conn.execute("SELECT store_marker FROM memory_registry_binding").fetchall()
+                        if len(binding) != 1 or binding[0][0] != self._registry.store_marker:
+                            raise RegistryError('store registry binding changed')
+                        self._registry.check(conn)
+                    self._transaction_remaining()
+                    yield conn
+                    self._transaction_remaining()
+                    if self._registry:
+                        binding = conn.execute("SELECT store_marker FROM memory_registry_binding").fetchall()
+                        if len(binding) != 1 or binding[0][0] != self._registry.store_marker:
+                            raise RegistryError('store registry binding changed')
+                        self._registry.append(self._registry.snapshot(conn))
+                    conn.execute("COMMIT")
+                except Exception:
+                    try:
+                        conn.execute("ROLLBACK")
+                    except sqlite3.Error:
+                        pass
+                    raise
+                finally:
+                    conn.close()
+        finally:
+            self._lock.release()
 
     def _init_db(self) -> None:
         with self._lock:
@@ -572,6 +629,13 @@ class PersonalMemoryStore:
                         tenant_id TEXT NOT NULL, source_id TEXT NOT NULL, version INTEGER NOT NULL,
                         source_version_id TEXT NOT NULL, content_hash TEXT NOT NULL,
                         PRIMARY KEY(tenant_id,source_id), FOREIGN KEY(source_id) REFERENCES memory_sources(id))""")
+                if current < 13:
+                    conn.execute("""CREATE TABLE IF NOT EXISTS memory_claim_authorizations (
+                        tenant_id TEXT NOT NULL, claim_id TEXT NOT NULL, claim_version INTEGER NOT NULL,
+                        source_id TEXT NOT NULL, source_version INTEGER NOT NULL, active INTEGER NOT NULL DEFAULT 1,
+                        PRIMARY KEY(tenant_id,claim_id,claim_version,source_id,source_version),
+                        FOREIGN KEY(claim_id) REFERENCES memory_claims(id),
+                        FOREIGN KEY(source_id) REFERENCES memory_sources(id))""")
                 if current < self.SCHEMA_VERSION:
                     conn.execute(
                         "INSERT OR REPLACE INTO memory_schema(id, version) VALUES (1, ?)",
@@ -1660,9 +1724,15 @@ class PersonalMemoryStore:
         confirmation_source_id: str | None = None,
         reliable_source_id: str | None = None,
         expected_version: int | None = None,
+        owner_event: tuple[str, int] | None = None,
     ) -> dict[str, object]:
         if expected_version is not None and (type(expected_version) is not int or expected_version < 1):
             raise ValidationError('expected_version: positive integer required')
+        if owner_event is not None and (actor.platform != 'bb' or expected_version is None
+                or confirmation_source_id is not None or reliable_source_id is not None
+                or not isinstance(owner_event,tuple) or len(owner_event)!=2
+                or not isinstance(owner_event[0],str) or type(owner_event[1]) is not int):
+            raise ValidationError('owner_event: invalid')
         pending_error: Exception | None = None
         with self._tx() as conn:
             tenant_id = self._ensure_principal_on(conn, actor)
@@ -1673,9 +1743,13 @@ class PersonalMemoryStore:
             if claim_row is None or newest is None:
                 self._deny_claim(conn, tenant_id=tenant_id, action="claim.confirm")
                 pending_error = NotFoundError("Claim not found")
+            elif owner_event is not None and (str(newest['sensitivity']) == 'restricted'
+                    or (newest['expires_at'] is not None and newest['expires_at'] <= utcnow_iso())):
+                self._deny_claim(conn, tenant_id=tenant_id, action="claim.confirm")
+                pending_error = NotFoundError("Claim not found")
             elif expected_version is not None and int(newest['version']) != expected_version:
                 pending_error = ValidationError('claim: candidate version changed')
-            elif str(newest["state"]) != MemoryState.CANDIDATE:
+            elif str(newest["state"]) != MemoryState.CANDIDATE and not (owner_event is not None and str(newest['state']) == MemoryState.CONFIRMED):
                 self._reject_claim(
                     conn,
                     tenant_id=tenant_id,
@@ -1685,7 +1759,25 @@ class PersonalMemoryStore:
                 pending_error = ValidationError("claim: invalid transition")
             else:
                 try:
-                    support_ids = self._resolve_confirmation_sources(
+                    if owner_event is not None:
+                        from .owner_attestation import _source_on, _valid_proof
+                        source = _source_on(self,conn,tenant_id,owner_event[0],owner_event[1])
+                        attestation=conn.execute('SELECT payload_enc FROM memory_owner_attestations WHERE tenant_id=? AND source_id=? AND version=?',
+                            (tenant_id,*owner_event)).fetchone()
+                        from .claim_authorization import confirmation_command
+                        expected=confirmation_command(claim_id,expected_version).encode()
+                        if not source or not attestation or source[1] != expected:
+                            raise ValidationError('owner_event: unavailable')
+                        wrapped=self._get_record_dek(conn,tenant_id=tenant_id,entity_kind='owner_attestation',
+                                                     entity_id=owner_event[0],version=owner_event[1])
+                        if wrapped is None: raise ValidationError('owner_event: unavailable')
+                        proof=json.loads(decrypt_record(self._kek,wrapped,attestation['payload_enc'],tenant_id=tenant_id,
+                            entity_kind='owner_attestation',entity_id=owner_event[0],version=owner_event[1]))
+                        if not _valid_proof(proof,source[1],source[2],source[0]['occurred_at'],source[0]['event_hash'],tenant_id,self):
+                            raise ValidationError('owner_event: unavailable')
+                        support_ids=[]
+                    else:
+                        support_ids = self._resolve_confirmation_sources(
                         conn,
                         tenant_id,
                         confirmation_source_id=confirmation_source_id,
@@ -1706,13 +1798,25 @@ class PersonalMemoryStore:
                     )
                     pending_error = exc
                 if pending_error is None:
-                    return self._confirm_claim_on(
+                    if owner_event is not None and str(newest['state']) == MemoryState.CONFIRMED:
+                        if not conn.execute('SELECT 1 FROM memory_claim_authorizations WHERE tenant_id=? AND claim_id=? AND claim_version=? AND active=1 LIMIT 1',
+                                            (tenant_id,claim_id,newest['version'])).fetchone():
+                            raise ValidationError('claim: independent confirmation already exists')
+                        conn.execute('INSERT OR IGNORE INTO memory_claim_authorizations VALUES(?,?,?,?,?,1)',
+                            (tenant_id,claim_id,newest['version'],*owner_event))
+                        return {'claim_id':claim_id,'claim_version_id':str(newest['id']),
+                                'version':newest['version'],'state':'confirmed'}
+                    result = self._confirm_claim_on(
                         conn,
                         tenant_id,
                         claim_row=claim_row,
                         newest=newest,
                         support_ids=support_ids,
                     )
+                    if owner_event is not None:
+                        conn.execute('INSERT INTO memory_claim_authorizations VALUES(?,?,?,?,?,1)',
+                            (tenant_id,claim_id,result['version'],*owner_event))
+                    return result
         raise pending_error
 
     def _confirm_claim_on(
@@ -1882,11 +1986,22 @@ class PersonalMemoryStore:
                     next_version = int(newest["version"]) + 1
                     previous_id = str(newest["id"])
                     previous_state = MemoryState(str(newest["state"]))
+                    event_bound = previous_state is MemoryState.CONFIRMED and conn.execute(
+                        'SELECT 1 FROM memory_claim_authorizations WHERE tenant_id=? AND claim_id=? AND claim_version=? LIMIT 1',
+                        (tenant_id,claim_id,newest['version'])).fetchone() is not None
+                    next_state = MemoryState.CANDIDATE if event_bound else previous_state
                     next_expires = fields["expires_at"]
                     if next_expires is None:
                         next_expires = newest["expires_at"]
                     if previous_state is MemoryState.CONFIRMED and fields["expires_at"] is None:
                         next_expires = None
+                    if event_bound:
+                        if fields['expires_at'] is None:
+                            prior=conn.execute('SELECT expires_at FROM memory_claim_versions WHERE tenant_id=? AND id=?',
+                                               (tenant_id,newest['supersedes_id'])).fetchone()
+                            next_expires=prior['expires_at'] if prior else None
+                        conn.execute('UPDATE memory_claim_authorizations SET active=0 WHERE tenant_id=? AND claim_id=? AND claim_version=?',
+                                     (tenant_id,claim_id,newest['version']))
                     conn.execute(
                         "UPDATE memory_claim_versions SET state = ? "
                         "WHERE id = ? AND tenant_id = ?",
@@ -1897,7 +2012,7 @@ class PersonalMemoryStore:
                         tenant_id=tenant_id,
                         claim_id=str(claim_row["id"]),
                         version=next_version,
-                        state=previous_state,
+                        state=next_state,
                         sensitivity=fields["sensitivity"] or str(newest["sensitivity"]),
                         content=fields["content"],
                         confidence=(
@@ -1939,7 +2054,7 @@ class PersonalMemoryStore:
                         conn,
                         tenant_id=tenant_id,
                         claim_id=str(claim_row["id"]),
-                        state=previous_state,
+                        state=next_state,
                         sensitivity=fields["sensitivity"] or str(newest["sensitivity"]),
                         content=fields["content"],
                         explanation=fields["explanation"],
@@ -1949,7 +2064,7 @@ class PersonalMemoryStore:
                         claim_version_id=version_id,
                         version=next_version,
                         claim_kind=str(claim_row["claim_kind"]),
-                        state=previous_state,
+                        state=next_state,
                         sensitivity=fields["sensitivity"] or str(newest["sensitivity"]),
                         confidence=(
                             float(newest["confidence"])
@@ -3106,10 +3221,14 @@ class PersonalMemoryStore:
         now = utcnow_iso()
         from .journal import erase_evidence_on
         if _redact_sources:
-            erase_evidence_on(self, conn, tenant_id, claim_id, now)
+            from .claim_authorization import confirmation_spans_on
+            spans,_,_,unavailable=confirmation_spans_on(self,conn,tenant_id,claim_id)
+            if unavailable: raise ConflictError('confirmation command span unavailable')
+            erase_evidence_on(self, conn, tenant_id, claim_id, now,extra_spans=spans)
         else:
             conn.execute("DELETE FROM memory_evidence WHERE tenant_id=? AND claim_id=?", (tenant_id, claim_id))
             conn.execute("DELETE FROM memory_relations WHERE tenant_id=? AND (from_claim_id=? OR to_claim_id=?)", (tenant_id, claim_id, claim_id))
+        conn.execute('DELETE FROM memory_claim_authorizations WHERE tenant_id=? AND claim_id=?',(tenant_id,claim_id))
         delete_claim_fts_rows(conn, tenant_id=tenant_id, claim_id=claim_id)
         self._destroy_claim_blobs(conn, tenant_id=tenant_id, claim_id=claim_id)
         conn.execute(
@@ -3150,7 +3269,8 @@ class PersonalMemoryStore:
         _redact_dependents: bool = True, _expiry_cutoff: str | None = None
     ) -> ErasureReceipt:
         from .layered_store import purge_projections_on
-        from .journal import erase_derived_sources_on
+        from .journal import erase_derived_sources_on, invalidate_claim_authorizations_on
+        invalidate_claim_authorizations_on(self,conn,tenant_id,source_id,purge=True)
         if _cascade_derived:
             erase_derived_sources_on(self, conn, tenant_id, source_id)
         conn.execute("DELETE FROM memory_source_lineage WHERE tenant_id=? AND source_id=?", (tenant_id, source_id))
@@ -3248,6 +3368,10 @@ class PersonalMemoryStore:
                 new_sources = sources_by_claim[claim] - sources
                 pending_sources.extend(new_sources)
                 sources.update(new_sources)
+        authorizations=[tuple(row) for row in conn.execute(
+            'SELECT claim_id,claim_version,source_id,source_version,active FROM memory_claim_authorizations WHERE tenant_id=? ORDER BY claim_id,claim_version,source_id,source_version',
+            (tenant_id,)) if row[0] in reachable_claims or row[0] in claim_ids or row[2] in source_ids]
+        sources.update(row[2] for row in authorizations)
         source_versions = [tuple(row) for row in conn.execute(
             "SELECT s.id, s.deleted_at, v.id, v.version, v.content_hash, v.deletion_state "
             "FROM memory_sources s LEFT JOIN memory_source_versions v "
@@ -3262,10 +3386,15 @@ class PersonalMemoryStore:
             if row[0] in reachable_claims]
         support = [row for row in support_all if row[1] in reachable_claims]
         evidence = [row for row in evidence_all if row[0] in reachable_claims]
-        data = json.dumps([2, tenant_id, sorted(set(claim_ids)), sorted(set(source_ids)), generated, lineage, source_versions, claims, support, evidence],
+        impact=[2, tenant_id, sorted(set(claim_ids)), sorted(set(source_ids)), generated, lineage, source_versions, claims, support, evidence]
+        if authorizations: impact.append(authorizations)
+        data = json.dumps(impact,
                           ensure_ascii=False, separators=(",", ":"))
+        from .claim_authorization import confirmation_spans_on
+        confirmation_counts=[confirmation_spans_on(self,conn,tenant_id,claim)[1:] for claim in set(claim_ids)]
         return ErasureImpact(len(generated), len(lineage),
-                             "v2:" + hashlib.sha256(data.encode("utf-8")).hexdigest())
+                             "v2:" + hashlib.sha256(data.encode("utf-8")).hexdigest(),
+                             *(sum(count[i] for count in confirmation_counts) for i in range(3)))
 
     def preview_erasure_impact(self, actor: Actor, *, claim_ids=(), source_ids=()) -> ErasureImpact:
         """Return purge impact bound to optional actor-owned target IDs.

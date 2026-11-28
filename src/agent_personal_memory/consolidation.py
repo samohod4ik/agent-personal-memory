@@ -415,7 +415,7 @@ def _batched_period(actor, *, period, start, timezone, store, adapter, budget, a
                    text='\n'.join('- ' + fact['content'] for fact in selected),
                    claim_ids=[fact['claim_id'] for fact in selected], usage=usage,
                    model_attempt={'status': 'accepted'})
-    with store._tx() as conn:
+    with store.publication_guard(), store._tx() as conn:
         master = conn.execute("SELECT owner FROM memory_jobs WHERE tenant_id=? AND job_key=?", (tenant,key)).fetchone()
         fresh = _input_on(store, conn, tenant, period, start, timezone)
         if master is None or master['owner'] != owner or fresh['fingerprint'] != data['fingerprint']:
@@ -591,7 +591,7 @@ def consolidate_period(actor: Actor, *, period: str, start: str, timezone: str =
             payload["reviews"].append(review)
             output_size += size
     payload["coverage"]["reviews_truncated"] = len(payload["reviews"]) < len(observations) + len(reviews)
-    with store._tx() as conn:
+    with store.publication_guard(), store._tx() as conn:
         lease = conn.execute("SELECT owner FROM memory_jobs WHERE tenant_id=? AND job_key=?", (tenant, key)).fetchone()
         fresh = _input_on(store, conn, tenant, period, start, timezone)
         if lease is None or lease["owner"] != owner or fresh["fingerprint"] != data["fingerprint"]:

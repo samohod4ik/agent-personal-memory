@@ -546,6 +546,7 @@ Post-merge-queue review round (`lanes/pm-oss-core`, reviewer sonnet5):
 | `src/agent_personal_memory/exclusion_rehearsal.py` | — | — | added | Original exact-version history-only exclusion for isolated maintenance rehearsal |
 | `src/agent_personal_memory/revision_registry.py` | — | — | added | Original external revision ledger and offline recovery; no external code copied |
 | `src/agent_personal_memory/preference_policy.py` | — | — | added | Pure verified-evidence preference decision policy |
+| `src/agent_personal_memory/claim_authorization.py` | — | — | added | Exact event-bound candidate confirmation command |
 | `src/agent_personal_memory/owner_attestation.py` | — | — | added | Encrypted version-bound host receipt cache; live revalidation required |
 | `src/agent_personal_memory/preference_watermarks.py` | — | — | added | Encrypted axis reset boundaries guarded by independent registry |
 | `src/agent_personal_memory/preference_decisions.py` | — | — | added | Transactional encrypted preference history and boundary updates |
