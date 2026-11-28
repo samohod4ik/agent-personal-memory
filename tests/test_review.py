@@ -31,6 +31,20 @@ FORBIDDEN_SELECTORS = ("tenant_id", "tenant", "user_id", "platform")
 
 
 class PersonalMemoryReviewTests(unittest.TestCase):
+    def test_confirm_rejects_a_different_candidate_version_atomically(self):
+        source = self.store.register_source(ALICE, source_kind='user_confirmation', external_ref='version-check',
+            content_hash=content_hash_for(b'yes'), snapshot=b'yes', observed_at=NOW,
+            retention_class='standard', metadata={'title': 'confirm'})
+        with self.assertRaises(ValidationError):
+            self.store.confirm_claim(ALICE, self.candidate_id, confirmation_source_id=source['source_id'],
+                                     expected_version=2)
+        candidates=list_candidate_memories(ALICE, include_content=True, store=self.store)['items']
+        current=next(item for item in candidates if item['claim_id']==self.candidate_id)
+        self.assertEqual((current['state'],current['version']),('candidate',1))
+        result=self.store.confirm_claim(ALICE,self.candidate_id,confirmation_source_id=source['source_id'],
+                                        expected_version=1)
+        self.assertEqual((result['state'],result['version']),('confirmed',2))
+
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory(prefix="hermes-pm-review-")
         self.data_dir = Path(self.tmp.name)

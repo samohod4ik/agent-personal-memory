@@ -1659,7 +1659,10 @@ class PersonalMemoryStore:
         *,
         confirmation_source_id: str | None = None,
         reliable_source_id: str | None = None,
+        expected_version: int | None = None,
     ) -> dict[str, object]:
+        if expected_version is not None and (type(expected_version) is not int or expected_version < 1):
+            raise ValidationError('expected_version: positive integer required')
         pending_error: Exception | None = None
         with self._tx() as conn:
             tenant_id = self._ensure_principal_on(conn, actor)
@@ -1670,6 +1673,8 @@ class PersonalMemoryStore:
             if claim_row is None or newest is None:
                 self._deny_claim(conn, tenant_id=tenant_id, action="claim.confirm")
                 pending_error = NotFoundError("Claim not found")
+            elif expected_version is not None and int(newest['version']) != expected_version:
+                pending_error = ValidationError('claim: candidate version changed')
             elif str(newest["state"]) != MemoryState.CANDIDATE:
                 self._reject_claim(
                     conn,
