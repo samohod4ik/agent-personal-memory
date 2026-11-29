@@ -15,6 +15,25 @@ def evidence(source, task, value, *, axis='reply_length', at=1, version=1, scope
 
 
 class PreferencePolicyTests(TestCase):
+    def test_pilot_dev_report_order_phrases_are_narrow_and_task_bound(self):
+        command='Put the reproduction command before the diagnosis.'
+        reason='For failed-test reports, now put the diagnosis first.'
+        self.assertEqual(classify_preference_text(command),('test_report','command','correction'))
+        self.assertEqual(classify_preference_text(reason),('test_report','reason','correction'))
+        for text in ('Put the reproduction command before the diagnosis only this time.',
+                     'For this project, put the reproduction command before the diagnosis.',
+                     'Do not put the reproduction command before the diagnosis.',
+                     'She said: "Put the reproduction command before the diagnosis."',
+                     'For failed-test reports, do not put the diagnosis first.',
+                     'For failed-test reports in this project, now put the diagnosis first.',
+                     'For this report only, put the diagnosis first.',
+                     '"For failed-test reports, now put the diagnosis first."'):
+            with self.subTest(text=text): self.assertIsNone(classify_preference_text(text))
+        proof={'server_id':'srv','source_event_id':'evt','ingress_order':1}
+        self.assertIsNone(evidence_from_verified_source('s',1,command,proof))
+        task={'rootEventId':'root','answerEventId':'answer','rootSequence':1,'answerSequence':2}
+        item=evidence_from_verified_source('s',1,command,{**proof,'task':task})
+        self.assertEqual((item.axis,item.value,item.kind),('test_report','command','correction'))
     def test_mixed_eleven_candidates_only_clear_two_axis_corrections_vote(self):
         # Synthetic representatives of the previously observed mixed categories.
         cases = [

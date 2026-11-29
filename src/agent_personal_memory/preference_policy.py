@@ -13,8 +13,8 @@ _VALUES = {'reply_length': frozenset({'brief', 'detailed'}), 'test_report': froz
 _PHRASES = {
     ('reply_length', 'brief'): frozenset({'пиши кратко', 'отвечай кратко', 'покороче', 'отвечай короче', 'пожалуйста, отвечай короче', 'be brief', 'shorter'}),
     ('reply_length', 'detailed'): frozenset({'пиши подробно', 'отвечай подробно', 'подробнее', 'дай более подробный ответ', 'more detail', 'be detailed'}),
-    ('test_report', 'command'): frozenset({'сначала команду', 'команду сначала', 'в отчете об ошибке теста сначала покажи команду', 'command first'}),
-    ('test_report', 'reason'): frozenset({'сначала причину', 'причину сначала', 'в отчете об ошибке теста сначала укажи причину', 'reason first'}),
+    ('test_report', 'command'): frozenset({'сначала команду', 'команду сначала', 'в отчете об ошибке теста сначала покажи команду', 'command first', 'put the reproduction command before the diagnosis'}),
+    ('test_report', 'reason'): frozenset({'сначала причину', 'причину сначала', 'в отчете об ошибке теста сначала укажи причину', 'reason first', 'for failed-test reports, now put the diagnosis first'}),
 }
 
 

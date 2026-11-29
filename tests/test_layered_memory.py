@@ -398,8 +398,13 @@ class LayeredMemoryTests(unittest.TestCase):
 
     def test_verified_provider_is_shared_by_core_recall_and_export(self):
         actor=apm.Actor('bb','provider-owner')
+        from datetime import datetime,timezone
+        text='Synthetic direct preference for tea.'
+        source=apm.record_turn(actor,event_id='provider-evidence',text=text,role='user',origin='direct',
+            occurred_at=datetime.now(timezone.utc).isoformat(),policy=apm.CapturePolicy(enabled=True),store=self.store)
         item={'claim_id':'policy-test','version':1,'claim_kind':'preference','state':'confirmed',
-              'content':'Synthetic preference for tea.','created_at':NOW,'evidence':[], 'virtual_policy':True}
+              'content':'Synthetic preference for tea.','created_at':NOW,'evidence':[{'source_id':source['source_id'],
+              'source_version':source['version'],'start':0,'end':len(text),'occurred_at':NOW}], 'virtual_policy':True}
         self.store._preference_provider=lambda requested: {'items':[item] if requested == actor else [],'warnings':[]}
         self.assertIn('Synthetic preference',apm.build_core(actor,store=self.store)['text'])
         self.assertTrue(any('Synthetic preference' in row['content'] for row in apm.recall(actor,query='tea',store=self.store)['items']))

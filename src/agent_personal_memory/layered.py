@@ -164,10 +164,38 @@ def recall(actor: Actor, *, query: str, store: PersonalMemoryStore, token_budget
     if type(token_budget) is not int or not 1 <= token_budget <= 32000 or type(limit) is not int or not 1 <= limit <= 500:
         raise ValidationError("recall budget: out of range")
     claims,warnings = _claim_snapshot(actor,store)
+    # Rank virtual preferences against their current, independently verified
+    # source statements as well as their display text.  The source text is
+    # used only for scoring and is never included in the returned item.
+    support_scores = {}
+    if actor.platform == 'bb' and any(item.get('virtual_policy') for item in claims):
+        allowed = []
+        with store._tx() as conn:
+            tenant=store._ensure_principal_on(conn,actor)
+            for item in claims:
+                if not item.get('virtual_policy'):
+                    allowed.append(item);continue
+                evidence=item.get('evidence')
+                if not isinstance(evidence,list) or not evidence:
+                    warnings.append('Preference support changed; retry.');continue
+                scores=[]
+                try:
+                    for proof in evidence:
+                        event,quote=_evidence_source_on(store,conn,tenant,proof['source_id'],proof['source_version'],
+                            proof['start'],proof['end'],require_unredacted=True)
+                        if event['role']!='user' or event['origin']!='direct' or quote!=event['text']:
+                            raise ValidationError('preference support changed')
+                        scores.append(_score(query,quote))
+                except (NotFoundError,ValidationError,KeyError,TypeError):
+                    warnings.append('Preference support changed; retry.');continue
+                support_scores[item['claim_id']]=max(scores,default=0.0)
+                allowed.append(item)
+        claims=allowed
     core = _core_from_claims(claims,min(1200,token_budget * 4),warnings)
     used = math.ceil(len(core["text"]) / 4)
     current = {c["claim_id"]: c for c in claims}
-    ranked = sorted((( _score(query, c["content"]), c) for c in current.values()), key=lambda pair: (-pair[0], pair[1]["claim_id"]))
+    ranked = sorted(((max(_score(query, c["content"]),support_scores.get(c['claim_id'],0.0)), c)
+                     for c in current.values()), key=lambda pair: (-pair[0], pair[1]["claim_id"]))
     candidates = [{**c, "layer": "claim", "score": score} for score, c in ranked if score > 0]
     seeds = {c["claim_id"] for c in candidates[:3]}
     for cid in _neighbors(actor, store, seeds, current, 5):
