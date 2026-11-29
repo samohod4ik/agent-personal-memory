@@ -12,7 +12,7 @@ from .types import Actor
 
 
 def _valid_proof(proof, text, metadata, occurred_at, event_hash, tenant, store):
-    if not isinstance(proof, dict) or set(proof) - {'server_id','source_event_id','sequence','text_sha256','created_at_ms','ingress_order','task','preference_revoke'}:
+    if not isinstance(proof, dict) or set(proof) - {'server_id','source_event_id','sequence','text_sha256','created_at_ms','ingress_order','task','preference_revoke','automatic_context'}:
         return False
     if (not all(isinstance(proof.get(k), str) and 0 < len(proof[k]) <= 256 for k in ('server_id','source_event_id'))
             or type(proof.get('sequence')) is not int or proof['sequence'] < 1
@@ -45,6 +45,14 @@ def _valid_proof(proof, text, metadata, occurred_at, event_hash, tenant, store):
     revoke = proof.get('preference_revoke')
     if revoke is not None and (not isinstance(revoke, dict) or set(revoke) != {'axis'} or revoke['axis'] not in ('reply_length', 'test_report')):
         return False
+    automatic=proof.get('automatic_context')
+    if automatic is not None:
+        if (not isinstance(automatic,dict) or set(automatic)!={'rootEventId','answerEventId','rootSequence','answerSequence'}
+                or not all(isinstance(automatic.get(k),str) and automatic[k] for k in ('rootEventId','answerEventId'))
+                or len({automatic['rootEventId'],automatic['answerEventId'],proof['source_event_id']})!=3
+                or type(automatic.get('rootSequence')) is not int or type(automatic.get('answerSequence')) is not int
+                or not 0 < automatic['rootSequence'] < automatic['answerSequence'] < proof['sequence']):
+            return False
     return len(encode(proof)) <= 8192
 
 

@@ -35,6 +35,15 @@ class OwnerAttestationTests(TestCase):
         proof={**self.proof,'preference_revoke':{'axis':'reply_length'}}
         self.assertTrue(attach_owner_attestation(self.actor,self.item['source_id'],self.item['version'],proof,store=self.store))
         self.assertEqual(get_owner_attestation(self.actor,self.item['source_id'],self.item['version'],store=self.store),proof)
+    def test_automatic_causal_context_is_stored_without_itself_granting_a_vote(self):
+        from agent_personal_memory.preference_policy import evidence_from_verified_source
+        context={'rootEventId':'root','answerEventId':'answer','rootSequence':1,'answerSequence':3}
+        proof={**self.proof,'automatic_context':context}
+        self.assertTrue(attach_owner_attestation(self.actor,self.item['source_id'],self.item['version'],proof,store=self.store))
+        self.assertEqual(get_owner_attestation(self.actor,self.item['source_id'],self.item['version'],store=self.store),proof)
+        self.assertIsNone(evidence_from_verified_source(self.item['source_id'],self.item['version'],'Please be brief',proof))
+        bad={**proof,'automatic_context':{**context,'answerSequence':5}}
+        self.assertFalse(attach_owner_attestation(self.actor,self.item['source_id'],self.item['version'],bad,store=self.store))
     def test_source_forget_destroys_attestation_and_key(self):
         self.assertTrue(attach_owner_attestation(self.actor,self.item['source_id'],self.item['version'],self.proof,store=self.store))
         self.store.erase_source(self.actor,self.item['source_id'])
