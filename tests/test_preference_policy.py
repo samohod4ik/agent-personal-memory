@@ -18,10 +18,13 @@ class PreferencePolicyTests(TestCase):
     def test_bounded_direct_grammar_for_two_axes_and_replacements(self):
         cases=[
             ('Please keep your replies concise',('reply_length','brief','correction')),
+            ('Please be brief',('reply_length','brief','correction')),
             ('теперь всегда отвечай лаконично',('reply_length','brief','replace')),
+            ('Теперь всегда давай короткие ответы',('reply_length','brief','replace')),
             ('Please keep responses detailed',('reply_length','detailed','correction')),
             ('Пожалуйста, пиши развёрнуто',('reply_length','detailed','correction')),
             ('For failed-test reports, please put the reproduction command before the diagnosis',('test_report','command','correction')),
+            ('Сначала покажи команду воспроизведения, затем причину падения теста',('test_report','command','correction')),
             ('For failed-test reports, put the diagnosis before the reproduction command',('test_report','reason','correction')),
             ('Теперь всегда сначала команду',('test_report','command','replace')),
             ('From now on always: reason first',('test_report','reason','replace')),
@@ -29,6 +32,10 @@ class PreferencePolicyTests(TestCase):
         for text,expected in cases:
             with self.subTest(text=text):self.assertEqual(classify_preference_text(text),expected)
         for text in ('Do not keep your replies concise',
+                     'Do not be brief',
+                     'Please be brief only this time',
+                     'Теперь всегда давай короткие ответы только в этом проекте',
+                     'Не показывай сначала команду воспроизведения, затем причину падения теста',
                      'Please keep your replies concise only this time',
                      'For this project please keep your replies concise',
                      'She said: "Please keep your replies concise"',

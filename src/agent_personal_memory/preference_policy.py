@@ -23,21 +23,27 @@ _PHRASES = {
 _GRAMMAR = {
     ('reply_length','brief'): (
         r'(?:пожалуйста,? )?(?:пиши|отвечай) (?:кратко|короче|лаконично)',
+        r'(?:пожалуйста,? )?давай (?:короткие|краткие) ответы',
+        r'(?:please )?be (?:brief|concise)',
         r'(?:please )?keep (?:your )?(?:replies|responses) (?:concise|brief|short)',
         r'(?:please )?(?:reply|respond|answer) (?:concisely|briefly)',
     ),
     ('reply_length','detailed'): (
         r'(?:пожалуйста,? )?(?:пиши|отвечай) (?:подробно|развернуто)',
+        r'(?:пожалуйста,? )?давай (?:подробные|развернутые) ответы',
+        r'(?:please )?be detailed',
         r'(?:please )?keep (?:your )?(?:replies|responses) detailed',
         r'(?:please )?(?:reply|respond|answer) (?:in detail|thoroughly)',
     ),
     ('test_report','command'): (
         r'(?:for (?:failed-test|failed test|failing-test) reports, )?(?:please )?put (?:the )?reproduction command before (?:the )?diagnosis',
         r'(?:пожалуйста,? )?(?:сначала команду|команду сначала)',
+        r'(?:пожалуйста,? )?сначала (?:покажи|укажи) команду воспроизведения, затем причину падения теста',
     ),
     ('test_report','reason'): (
         r'(?:for (?:failed-test|failed test|failing-test) reports, )?(?:please )?put (?:the )?diagnosis before (?:the )?reproduction command',
         r'(?:пожалуйста,? )?(?:сначала причину|причину сначала)',
+        r'(?:пожалуйста,? )?сначала (?:покажи|укажи) причину падения теста, затем команду воспроизведения',
     ),
 }
 
