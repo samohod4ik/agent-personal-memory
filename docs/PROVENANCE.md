@@ -567,6 +567,7 @@ Post-merge-queue review round (`lanes/pm-oss-core`, reviewer sonnet5):
 | `tests/test_exclusion_rehearsal.py` | — | — | added | History-only exclusion and conflict regressions |
 | `tests/test_preference_policy.py` | — | — | added | Independent-task and scope decision regressions |
 | `tests/test_owner_attestation.py` | — | — | added | Version-bound receipt, privacy and erasure regressions |
+| `tests/test_legacy_auto_projection.py` | — | — | added | Legacy automatic promotion visibility, history and trusted reauthorization regressions |
 | `tests/test_preference_watermarks.py` | — | — | added | Boundary monotonicity, isolation, erasure and restore regressions |
 | `tests/test_preference_decisions.py` | — | — | added | Atomic verified decision, reset and history regressions |
 | `tests/test_preference_frontiers.py` | — | — | added | Consent epoch, frontier concurrency and restore regressions |

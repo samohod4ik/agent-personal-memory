@@ -173,7 +173,7 @@ def _collapse_promoted(
             (str(item["claim_id"]), int(item["version"]) - 1)
         )
         if (
-            item["reason"] == "promoted"
+            item["reason"] in {"promoted", "owner_confirmed"}
             and previous is not None
             and previous["reason"] == "created"
         ):
@@ -235,17 +235,27 @@ def history_entries_on(
     included = _component_claims(memory, conn, tenant_id, root_claim_id)
     links_to = _accepted_links_to(conn, tenant_id, included)
     entries: list[dict[str, Any]] = []
+    unavailable_ids: set[str] = set()
     for claim_id in sorted(included):
-        entries.extend(
-            _claim_entries(
+        versions = conn.execute('SELECT version FROM memory_claim_versions WHERE tenant_id=? AND claim_id=?',
+                                (tenant_id,claim_id)).fetchall()
+        unavailable = any(memory._legacy_unproven_auto_on(conn,tenant_id,claim_id,version['version'])
+            and not memory._legacy_original_available_on(conn,tenant_id,claim_id,version['version'])
+            for version in versions)
+        if unavailable:
+            unavailable_ids.add(claim_id)
+        claim_entries = _claim_entries(
                 memory,
                 conn,
                 tenant_id,
                 claim_id,
                 links_to,
-                include_content=include_content,
+                include_content=include_content and not unavailable,
             )
-        )
+        if unavailable:
+            for entry in claim_entries:
+                entry['original_unavailable'] = True
+        entries.extend(claim_entries)
     if collapse_promoted:
         entries = _collapse_promoted(entries)
     entries.sort(
@@ -255,13 +265,16 @@ def history_entries_on(
             int(item["version"]),
         )
     )
-    return {
+    result = {
         "claim_id": root_claim_id,
         "current_claim_id": _current_claim_id(
             conn, tenant_id, root_claim_id, included
         ),
         "entries": entries,
     }
+    if root_claim_id in unavailable_ids:
+        result['original_unavailable'] = True
+    return result
 
 
 def personal_memory_history(

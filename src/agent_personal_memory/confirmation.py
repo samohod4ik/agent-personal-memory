@@ -360,10 +360,20 @@ def bind_targets(
     targets: list[BoundTarget] = []
     items: list[dict[str, object]] = []
     for claim_id in claim_ids:
-        row = get_authorized_claim(actor, claim_id, include_content=True, store=store)
+        row = get_authorized_claim(actor, claim_id, include_content=True, store=store, _legacy_review=True)
         if require_state is not None and str(row.get("state")) != require_state:
             raise ValidationError("claim: not a candidate")
         content = row.get("content")
+        if row.get('original_unavailable'):
+            # Bind the precise version without exposing unavailable text in the preview.
+            with store._tx() as conn:
+                tenant = store._ensure_principal_on(conn, actor)
+                newest = store._newest_claim_version(conn, tenant, claim_id)
+                if (newest is None or newest['version'] != row['version']
+                    or not store._legacy_unproven_auto_on(conn,tenant,claim_id,newest['version'])
+                    or store._legacy_original_available_on(conn,tenant,claim_id,newest['version'])):
+                    raise ValidationError('claim: changed')
+                content, _ = store._decrypt_claim_fields(conn,tenant_id=tenant,claim_id=claim_id,version_row=newest)
         if isinstance(content, str):
             payload = content.encode("utf-8")
         elif isinstance(content, (bytes, bytearray)):

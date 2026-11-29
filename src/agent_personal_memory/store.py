@@ -413,6 +413,28 @@ class ErasureImpact:
     confirmation_unavailable: int = 0
 
 
+_LEGACY_UNPROVEN_AUTO = """(
+    v.state='confirmed'
+    AND (v.change_reason IS NULL OR v.change_reason<>'owner_confirmed')
+    AND EXISTS (SELECT 1 FROM memory_support x JOIN memory_sources s
+        ON s.tenant_id=x.tenant_id AND s.id=x.source_id
+        WHERE x.tenant_id=c.tenant_id AND x.claim_id=c.id AND s.source_kind='auto_insight_turn')
+)"""
+
+_LEGACY_LIVE_ORIGINAL = """EXISTS (SELECT 1 FROM memory_evidence e
+    JOIN memory_support x ON x.tenant_id=e.tenant_id AND x.claim_id=e.claim_id AND x.source_id=e.source_id
+    JOIN memory_sources s ON s.tenant_id=e.tenant_id AND s.id=e.source_id
+    JOIN memory_journal j ON j.tenant_id=e.tenant_id AND j.source_id=e.source_id
+    JOIN memory_source_versions sv ON sv.tenant_id=e.tenant_id AND sv.source_id=e.source_id AND sv.version=e.source_version
+    JOIN memory_keys k ON k.tenant_id=e.tenant_id AND k.entity_kind='source' AND k.entity_id=e.source_id AND k.version=e.source_version
+    WHERE e.tenant_id=c.tenant_id AND e.claim_id=c.id AND e.claim_version=v.version AND s.source_kind='auto_insight_turn'
+    AND s.deleted_at IS NULL AND j.redacted=0 AND j.expires_at>strftime('%Y-%m-%dT%H:%M:%SZ','now')
+    AND sv.deletion_state='active' AND k.destroyed_at IS NULL
+    AND sv.version=(SELECT MAX(v2.version) FROM memory_source_versions v2 WHERE v2.tenant_id=e.tenant_id AND v2.source_id=e.source_id)
+    AND NOT EXISTS (SELECT 1 FROM memory_quarantined_sources q WHERE q.tenant_id=e.tenant_id AND q.source_id=e.source_id)
+    AND NOT EXISTS (SELECT 1 FROM memory_maintenance_exclusions x2 WHERE x2.tenant_id=e.tenant_id AND x2.source_id=e.source_id))"""
+
+
 class PersonalMemoryStore:
     SCHEMA_VERSION = SCHEMA_VERSION
 
@@ -519,6 +541,26 @@ class PersonalMemoryStore:
                            (tenant,claim,version)).fetchone()
         allowed=getattr(self._authorization_read_scope,'allowed',None)
         return not bound or (allowed is not None and (claim,version) in allowed)
+
+    def _legacy_unproven_auto_on(self, conn, tenant, claim, version):
+        return conn.execute('''SELECT 1 FROM memory_claims c JOIN memory_claim_versions v
+            ON v.tenant_id=c.tenant_id AND v.claim_id=c.id JOIN memory_principals p ON p.id=c.tenant_id
+            WHERE p.platform='bb' AND c.tenant_id=? AND c.id=? AND v.version=? AND ''' +
+            _LEGACY_UNPROVEN_AUTO, (tenant,claim,version)).fetchone() is not None
+
+    def _legacy_original_available_on(self, conn, tenant, claim, version):
+        return conn.execute('''SELECT 1 FROM memory_claims c JOIN memory_claim_versions v
+            ON v.tenant_id=c.tenant_id AND v.claim_id=c.id WHERE c.tenant_id=? AND c.id=? AND v.version=? AND '''+
+            _LEGACY_LIVE_ORIGINAL,(tenant,claim,version)).fetchone() is not None
+
+    def _claim_current_visible_on(self, conn, tenant, claim, version):
+        if not self._claim_authorization_visible_on(conn,tenant,claim,version): return False
+        if not self._legacy_unproven_auto_on(conn,tenant,claim,version): return True
+        if not self._legacy_original_available_on(conn,tenant,claim,version): return False
+        allowed=getattr(self._authorization_read_scope,'allowed',None)
+        return (allowed is not None and (claim,version) in allowed and conn.execute(
+            'SELECT 1 FROM memory_claim_authorizations WHERE tenant_id=? AND claim_id=? AND claim_version=? AND active=1',
+            (tenant,claim,version)).fetchone() is not None)
 
     def _connect(self, timeout: float = 30) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=timeout, isolation_level=None)
@@ -1798,10 +1840,20 @@ class PersonalMemoryStore:
                     )
                     pending_error = exc
                 if pending_error is None:
+                    if owner_event is not None and str(newest['state']) != MemoryState.CONFIRMED:
+                        prior=conn.execute('SELECT version FROM memory_claim_versions WHERE tenant_id=? AND claim_id=?',
+                                           (tenant_id,claim_id)).fetchall()
+                        if any(self._legacy_unproven_auto_on(conn,tenant_id,claim_id,row['version'])
+                               and not self._legacy_original_available_on(conn,tenant_id,claim_id,row['version']) for row in prior):
+                            raise ValidationError('claim: original unavailable')
                     if owner_event is not None and str(newest['state']) == MemoryState.CONFIRMED:
-                        if not conn.execute('SELECT 1 FROM memory_claim_authorizations WHERE tenant_id=? AND claim_id=? AND claim_version=? AND active=1 LIMIT 1',
-                                            (tenant_id,claim_id,newest['version'])).fetchone():
-                            raise ValidationError('claim: independent confirmation already exists')
+                        existing=conn.execute('SELECT 1 FROM memory_claim_authorizations WHERE tenant_id=? AND claim_id=? AND claim_version=? AND active=1 LIMIT 1',
+                                              (tenant_id,claim_id,newest['version'])).fetchone()
+                        if not existing:
+                            if not self._legacy_unproven_auto_on(conn,tenant_id,claim_id,newest['version']):
+                                raise ValidationError('claim: independent confirmation already exists')
+                            if not self._legacy_original_available_on(conn,tenant_id,claim_id,newest['version']):
+                                raise ValidationError('claim: original unavailable')
                         conn.execute('INSERT OR IGNORE INTO memory_claim_authorizations VALUES(?,?,?,?,?,1)',
                             (tenant_id,claim_id,newest['version'],*owner_event))
                         return {'claim_id':claim_id,'claim_version_id':str(newest['id']),
@@ -1812,6 +1864,7 @@ class PersonalMemoryStore:
                         claim_row=claim_row,
                         newest=newest,
                         support_ids=support_ids,
+                        change_reason='owner_confirmed' if owner_event is not None else 'promoted',
                     )
                     if owner_event is not None:
                         conn.execute('INSERT INTO memory_claim_authorizations VALUES(?,?,?,?,?,1)',
@@ -2242,47 +2295,11 @@ class PersonalMemoryStore:
     ) -> list[dict[str, object]]:
         kind = validate_optional_claim_kind(claim_kind)
         lim = validate_list_limit(limit)
-        now = utcnow_iso()
-        active = sorted(item.value for item in ACTIVE_READ_STATES)
-        placeholders = ",".join("?" for _ in active)
-        with self._tx() as conn:
-            tenant_id = self._ensure_principal_on(conn, actor)
-            sql = (
-                "SELECT c.id AS claim_id, v.version, v.id AS claim_version_id, "
-                "c.claim_kind, v.state, v.sensitivity, v.confidence, "
-                "v.expires_at, v.created_at "
-                "FROM memory_claims c "
-                "JOIN memory_claim_versions v "
-                "ON v.claim_id = c.id AND v.tenant_id = c.tenant_id "
-                "WHERE c.tenant_id = ? AND c.deleted_at IS NULL "
-                "AND v.version = ("
-                "SELECT MAX(v2.version) FROM memory_claim_versions v2 "
-                "WHERE v2.claim_id = c.id"
-                f") AND v.state IN ({placeholders}) "
-                "AND v.sensitivity <> 'restricted' "
-                "AND (v.expires_at IS NULL OR v.expires_at > ?)"
-            )
-            params: list[object] = [tenant_id, *active, now]
-            if kind is not None:
-                sql += " AND c.claim_kind = ?"
-                params.append(kind)
-            sql += " ORDER BY v.created_at DESC, v.rowid DESC LIMIT ?"
-            params.append(lim)
-            rows = conn.execute(sql, params).fetchall()
-            return [
-                {
-                    "claim_id": str(row["claim_id"]),
-                    "version": int(row["version"]),
-                    "claim_version_id": str(row["claim_version_id"]),
-                    "claim_kind": str(row["claim_kind"]),
-                    "state": str(row["state"]),
-                    "sensitivity": str(row["sensitivity"]),
-                    "confidence": float(row["confidence"]),
-                    "expires_at": row["expires_at"],
-                    "created_at": str(row["created_at"]),
-                }
-                for row in rows
-            ]
+        from .query import query_claims
+        rows = query_claims(actor,claim_kinds=[kind] if kind else None,limit=lim,store=self)
+        keys = ('claim_id','version','claim_version_id','claim_kind','state',
+                'sensitivity','confidence','expires_at','created_at')
+        return [{key:row[key] for key in keys} for row in rows]
 
     def _lookup_claim_link(
         self, conn: sqlite3.Connection, tenant_id: str, from_claim_id: str, to_claim_id: str
@@ -2854,18 +2871,21 @@ class PersonalMemoryStore:
             source_rows = conn.execute(
                 "SELECT s.id AS source_id, s.source_kind, s.created_at, "
                 "v.version, v.observed_at, v.retention_class, v.deletion_state, "
-                "v.snapshot_enc, v.locator_enc, v.metadata_enc "
+                "v.snapshot_enc, v.locator_enc, v.metadata_enc, "
+                "EXISTS (SELECT 1 FROM memory_journal j WHERE j.tenant_id=s.tenant_id AND j.source_id=s.id) AS journal_source "
                 "FROM memory_sources s "
                 "JOIN memory_source_versions v "
                 "ON v.source_id = s.id AND v.tenant_id = s.tenant_id "
                 "WHERE s.tenant_id = ? AND s.deleted_at IS NULL "
                 "AND NOT EXISTS (SELECT 1 FROM memory_quarantined_sources q WHERE q.tenant_id=s.tenant_id AND q.source_id=s.id) "
+                "AND (?=0 OR NOT EXISTS (SELECT 1 FROM memory_journal j WHERE j.tenant_id=s.tenant_id AND j.source_id=s.id AND (j.redacted=1 OR j.expires_at<=?))) "
+                "AND (?=0 OR NOT EXISTS (SELECT 1 FROM memory_maintenance_exclusions x WHERE x.tenant_id=s.tenant_id AND x.source_id=s.id)) "
                 "AND v.version = ("
                 "SELECT MAX(v2.version) FROM memory_source_versions v2 "
                 "WHERE v2.source_id = s.id"
                 ") "
                 "ORDER BY v.observed_at DESC, s.id DESC",
-                (tenant_id,),
+                (tenant_id, int(actor.platform=='bb'), utcnow_iso(), int(actor.platform=='bb')),
             ).fetchall()
             sources: list[dict[str, object]] = []
             for row in source_rows:
@@ -2880,20 +2900,23 @@ class PersonalMemoryStore:
                     snapshot = _export_bytes(decrypted[0])
                     locator = decrypted[1]
                     label = _source_label(decrypted[2])
-                sources.append(
-                    {
-                        "source_id": source_id,
-                        "source_kind": str(row["source_kind"]),
-                        "label": label,
-                        "version": int(row["version"]),
-                        "observed_at": str(row["observed_at"]),
-                        "created_at": str(row["created_at"]),
-                        "retention_class": str(row["retention_class"]),
-                        "deletion_state": str(row["deletion_state"]),
-                        "snapshot": snapshot,
-                        "external_ref": locator,
-                    }
-                )
+                source_item = {
+                    "source_id": source_id,
+                    "source_kind": str(row["source_kind"]),
+                    "label": label,
+                    "version": int(row["version"]),
+                    "observed_at": str(row["observed_at"]),
+                    "created_at": str(row["created_at"]),
+                    "retention_class": str(row["retention_class"]),
+                    "deletion_state": str(row["deletion_state"]),
+                    "snapshot": snapshot,
+                    "external_ref": locator,
+                }
+                if actor.platform == 'bb' and row['journal_source']:
+                    metadata = decrypted[2] if decrypted is not None else {}
+                    source_item['role'] = metadata.get('role')
+                    source_item['origin'] = metadata.get('origin')
+                sources.append(source_item)
             claim_rows = conn.execute(
                 "SELECT id, claim_kind, created_at FROM memory_claims "
                 "WHERE tenant_id = ? AND deleted_at IS NULL "
@@ -2903,6 +2926,9 @@ class PersonalMemoryStore:
             claims: list[dict[str, object]] = []
             for claim in claim_rows:
                 claim_id = str(claim["id"])
+                newest = self._newest_claim_version(conn,tenant_id,claim_id)
+                if newest is not None and not self._claim_current_visible_on(conn,tenant_id,claim_id,newest['version']):
+                    continue
                 versions = conn.execute(
                     "SELECT id, version, state, sensitivity, confidence, "
                     "content_enc, explanation_enc, valid_from, valid_to, "
@@ -3015,6 +3041,7 @@ class PersonalMemoryStore:
             if (
                 row is None
                 or newest is None
+                or (newest is not None and not self._claim_current_visible_on(conn,tenant_id,claim_id,newest['version']))
                 or str(newest["state"]) == MemoryState.DELETED
                 or str(newest["sensitivity"]) == "restricted"
                 or (
@@ -3462,7 +3489,11 @@ class PersonalMemoryStore:
                     self._deny_claim(conn, tenant_id=tenant_id, action="claim.erase")
                     pending_error = ConflictError("Delete target set changed")
                     break
-                if require_state is not None and str(newest["state"]) != require_state:
+                legacy_review = (require_state == MemoryState.CANDIDATE.value
+                    and self._legacy_unproven_auto_on(conn,tenant_id,claim_id,newest['version'])
+                    and not conn.execute('SELECT 1 FROM memory_claim_authorizations WHERE tenant_id=? AND claim_id=? AND claim_version=?',
+                                         (tenant_id,claim_id,newest['version'])).fetchone())
+                if require_state is not None and str(newest["state"]) != require_state and not legacy_review:
                     self._deny_claim(conn, tenant_id=tenant_id, action="claim.erase")
                     pending_error = ConflictError("Delete target set changed")
                     break

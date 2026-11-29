@@ -25,13 +25,18 @@ def current_claims_on(store, conn, tenant, *, include_auto_core=True):
     out, automatic = [], []
     principal = conn.execute("SELECT platform FROM memory_principals WHERE id=?", (tenant,)).fetchone()
     for row in rows:
-        if not store._claim_authorization_visible_on(conn,tenant,row['claim_id'],row['version']):
+        if not store._claim_current_visible_on(conn,tenant,row['claim_id'],row['version']):
             continue
         is_auto = row["change_reason"] == REPLY_LENGTH_POLICY
         if is_auto and principal and principal['platform'] == 'bb':
-            # Legacy BB protocol signals were not host-authenticated owner
-            # attestations. Preserve their versions, but never personalize.
-            continue
+            # A separately verified owner authorization can make this exact
+            # legacy version current; the original protocol flag cannot.
+            allowed=getattr(store._authorization_read_scope,'allowed',None)
+            if not (allowed is not None and (row['claim_id'],row['version']) in allowed and conn.execute(
+                    'SELECT 1 FROM memory_claim_authorizations WHERE tenant_id=? AND claim_id=? AND claim_version=? AND active=1',
+                    (tenant,row['claim_id'],row['version'])).fetchone()):
+                continue
+            is_auto = False
         if is_auto and not include_auto_core:
             continue
         content, _ = store._decrypt_claim_fields(conn, tenant_id=tenant, claim_id=row["claim_id"], version_row=row)

@@ -15,4 +15,4 @@ class MemoryState(str, Enum):
 
 ACTIVE_READ_STATES = frozenset({MemoryState.CANDIDATE, MemoryState.CONFIRMED})
 
-CHANGE_REASONS = frozenset({"created", "promoted", "changed", "retracted", "auto_core_reply_length", "authorization_withdrawn"})
+CHANGE_REASONS = frozenset({"created", "promoted", "owner_confirmed", "changed", "retracted", "auto_core_reply_length", "authorization_withdrawn"})

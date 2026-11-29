@@ -62,7 +62,7 @@ class AutoCoreTests(TestCase):
         self.assertEqual(len(valid_projections(self.actor, store=self.store)), 1)
         self.assertEqual(self.calls, 1)
 
-    def test_legacy_bb_auto_is_not_personalized_but_history_and_manual_survive(self):
+    def test_legacy_bb_auto_and_unattested_public_confirmation_are_not_personalized(self):
         self.actor = apm.Actor("bb", "test-owner")
         source = self.record("brief", BRIEF)
         legacy_candidate = apm.remember_from_evidence(self.actor, source_id=source['source_id'], source_version=source['version'],
@@ -84,7 +84,9 @@ class AutoCoreTests(TestCase):
             start=0, end=len(statement), store=self.store)
         if candidate['state'] == 'candidate':
             apm.confirm_candidate_memory(self.actor, candidate['claim_id'], store=self.store)
-        self.assertIn(statement, apm.build_core(self.actor, store=self.store)['text'])
+        self.assertNotIn(statement, apm.build_core(self.actor, store=self.store)['text'])
+        self.assertTrue(any(item['claim_id']==candidate['claim_id'] and item['legacy_unverified']
+                            for item in apm.list_candidate_memories(self.actor,store=self.store)['items']))
         self.assertNotIn(BRIEF, apm.build_core(self.actor, store=self.store)['text'])
 
     def test_bb_legacy_single_statement_cannot_auto_confirm(self):

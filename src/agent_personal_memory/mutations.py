@@ -105,10 +105,10 @@ def _resolve_do_not_remember_targets(
     store: PersonalMemoryStore,
 ) -> list[str]:
     if target_id is not None:
-        get_authorized_claim(actor, target_id, store=store)
+        get_authorized_claim(actor, target_id, store=store, _legacy_review=True)
         return [target_id]
     assert phrase is not None
-    rows = query_claims(actor, include_content=True, limit=500, store=store)
+    rows = query_claims(actor, include_content=True, limit=500, store=store, _legacy_review=True)
     erased_ids: list[str] = []
     for row in rows:
         if len(erased_ids) >= _DO_NOT_REMEMBER_MAX:
@@ -229,7 +229,7 @@ def forget_personal_memory(
     lang = normalize_language(language)
     memory = store
     claim = _require_claim_id(claim_id)
-    get_authorized_claim(actor, claim, store=memory)
+    get_authorized_claim(actor, claim, store=memory, _legacy_review=True)
     return create_delete_preview(
         actor,
         action="forget_personal_memory",
