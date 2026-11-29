@@ -82,6 +82,64 @@ class ExclusionRehearsalTests(TestCase):
             exclude_exact_sources(self.actor, [target], store=self.store)
         self.assertIsNotNone(get_journal_event(self.actor, event_id='target', store=self.store))
 
+    def test_reviewed_empty_manifest_projection_is_excluded_atomically(self):
+        target=self.capture('target','synthetic excluded message')
+        neighbor=self.capture('neighbor','independent neighbor')
+        day=self.occurred[:10]
+        apm.consolidate_period(self.actor,period='day',start=day,store=self.store)
+        with self.store._tx() as conn:
+            tenant=self.store._ensure_principal_on(conn,self.actor)
+            row=conn.execute('SELECT id,fingerprint FROM memory_projections WHERE tenant_id=? AND period=? AND start=?',
+                             (tenant,'day',day)).fetchone()
+            reviewed={row['id']:row['fingerprint']}
+        with self.assertRaises(apm.ConflictError):
+            exclude_exact_sources(self.actor,[self.target(target,'synthetic excluded message')],store=self.store,
+                                  reviewed_projections={row['id']:'wrong-fingerprint'})
+        exclude_exact_sources(self.actor,[self.target(target,'synthetic excluded message')],store=self.store,
+                              reviewed_projections=reviewed)
+        from agent_personal_memory.consolidation import valid_projections
+        self.assertFalse(valid_projections(self.actor,store=self.store))
+        self.assertEqual(self.capture('target','synthetic excluded message')['reason'],'history_only')
+        result=apm.consolidate_period(self.actor,period='day',start=day,store=self.store)
+        self.assertEqual(result['status'],'completed')
+        self.assertNotIn(target['source_id'],str(result['projection']['evidence']))
+        self.assertIsNotNone(get_journal_event(self.actor,event_id='neighbor',store=self.store))
+        reopened=apm.PersonalMemoryStore(data_dir=self.directory.name)
+        self.assertIsNone(get_journal_event(self.actor,event_id='target',store=reopened))
+
+    def test_reviewed_projection_with_substantive_content_still_blocks(self):
+        from agent_personal_memory.layered_store import read_projection,put_projection
+        item=self.capture('target','synthetic excluded message');day=self.occurred[:10]
+        apm.consolidate_period(self.actor,period='day',start=day,store=self.store)
+        with self.store._tx() as conn:
+            tenant=self.store._ensure_principal_on(conn,self.actor)
+            row=conn.execute('SELECT * FROM memory_projections WHERE tenant_id=? AND period=? AND start=?',
+                             (tenant,'day',day)).fetchone()
+            payload=read_projection(self.store,conn,tenant,row);payload['text']='unreviewed substantive text'
+            new_id=put_projection(self.store,conn,tenant,period='day',start=day,timezone='UTC',
+                           fingerprint=row['fingerprint'],payload=payload,now=row['created_at'])
+            reviewed={new_id:row['fingerprint']}
+        with self.assertRaises(apm.ConflictError):
+            exclude_exact_sources(self.actor,[self.target(item,'synthetic excluded message')],store=self.store,
+                                  reviewed_projections=reviewed)
+        self.assertIsNotNone(get_journal_event(self.actor,event_id='target',store=self.store))
+
+    def test_reviewed_projection_with_unknown_evidence_field_blocks(self):
+        from agent_personal_memory.layered_store import read_projection,put_projection
+        item=self.capture('target','synthetic excluded message');day=self.occurred[:10]
+        apm.consolidate_period(self.actor,period='day',start=day,store=self.store)
+        with self.store._tx() as conn:
+            tenant=self.store._ensure_principal_on(conn,self.actor)
+            row=conn.execute('SELECT * FROM memory_projections WHERE tenant_id=? AND period=? AND start=?',
+                             (tenant,'day',day)).fetchone()
+            payload=read_projection(self.store,conn,tenant,row);payload['evidence']['unknown']=item['source_id']
+            new_id=put_projection(self.store,conn,tenant,period='day',start=day,timezone='UTC',
+                           fingerprint=row['fingerprint'],payload=payload,now=row['created_at'])
+            reviewed={new_id:row['fingerprint']}
+        with self.assertRaises(apm.ConflictError):
+            exclude_exact_sources(self.actor,[self.target(item,'synthetic excluded message')],store=self.store,
+                                  reviewed_projections=reviewed)
+
     def test_replay_of_assistant_after_excluded_parent_stays_history_only(self):
         parent = self.capture('parent', 'synthetic user')
         assistant = self.capture('assistant', 'synthetic answer', role='assistant', origin='derived',

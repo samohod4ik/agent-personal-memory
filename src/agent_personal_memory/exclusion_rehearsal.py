@@ -1,13 +1,14 @@
 """Private exact-source history-only rehearsal; distinct from trusted forget."""
 from __future__ import annotations
 
-from .layered_store import invalidate_generation_on
+from .layered_store import invalidate_generation_on, read_projection
 from .store import ConflictError, PersonalMemoryStore, utcnow_iso
 from .types import Actor
 from .validation import content_hash_for
 
 
-def exclude_exact_sources(actor: Actor, targets: list[dict], *, store: PersonalMemoryStore) -> None:
+def exclude_exact_sources(actor: Actor, targets: list[dict], *, store: PersonalMemoryStore,
+                          reviewed_projections: dict[str, str] | None = None) -> None:
     if not targets or len({item.get('source_id') for item in targets}) != len(targets):
         raise ConflictError('invalid exclusion targets')
     with store._tx() as conn:
@@ -16,6 +17,7 @@ def exclude_exact_sources(actor: Actor, targets: list[dict], *, store: PersonalM
         if any(not isinstance(sid, str) or not sid for sid in ids):
             raise ConflictError('invalid exclusion targets')
         earliest = None
+        originals = []
         for item in targets:
             sid = item['source_id']
             source = conn.execute('''SELECT s.created_at FROM memory_sources s JOIN memory_journal j
@@ -28,6 +30,7 @@ def exclude_exact_sources(actor: Actor, targets: list[dict], *, store: PersonalM
             snapshot, _, _ = store._decrypt_version(conn, tenant, sid, version)
             if content_hash_for(snapshot) != item.get('content_hash'):
                 raise ConflictError('excluded source content changed')
+            originals.append(snapshot.decode('utf-8'))
             if conn.execute('SELECT 1 FROM memory_quarantined_sources WHERE tenant_id=? AND source_id=?', (tenant, sid)).fetchone():
                 raise ConflictError('source already quarantined')
             earliest = min(earliest, source['created_at']) if earliest else source['created_at']
@@ -39,8 +42,29 @@ def exclude_exact_sources(actor: Actor, targets: list[dict], *, store: PersonalM
             raise ConflictError('excluded source has external descendants')
         if conn.execute("SELECT 1 FROM memory_jobs WHERE tenant_id=? AND state IN ('running','batch_running') LIMIT 1", (tenant,)).fetchone():
             raise ConflictError('consolidation is running')
-        if conn.execute('SELECT 1 FROM memory_projections WHERE tenant_id=? AND created_at>=? LIMIT 1', (tenant, earliest)).fetchone():
-            raise ConflictError('new projection requires dependency review')
+        projections = conn.execute('SELECT * FROM memory_projections WHERE tenant_id=? AND created_at>=?',
+                                   (tenant, earliest)).fetchall()
+        if projections:
+            if not isinstance(reviewed_projections,dict) or {row['id']:row['fingerprint'] for row in projections} != reviewed_projections:
+                raise ConflictError('new projection requires dependency review')
+            allowed={'bounds','candidates','children','claim_ids','coverage','evidence','method','model_attempt',
+                     'period','reviews','start','text','timezone','usage'}
+            def has_target(value):
+                if isinstance(value,dict): return any(has_target(v) for v in value.values())
+                if isinstance(value,list): return any(has_target(v) for v in value)
+                return isinstance(value,str) and (value in ids or any(text and text in value for text in originals))
+            for row in projections:
+                payload=read_projection(store,conn,tenant,row)
+                if (not isinstance(payload,dict) or set(payload)-allowed or payload.get('method')!='extractive'
+                    or any(payload.get(k) for k in ('text','children','claim_ids','candidates','reviews'))
+                    or not isinstance(payload.get('evidence'),dict)
+                    or set(payload['evidence'])!={'review_version','sources','claims','children','capture_windows'}
+                    or payload['evidence'].get('claims') or payload['evidence'].get('children')
+                    or not isinstance(payload['evidence'].get('sources'),list)
+                    or any(not isinstance(x,list) or len(x)!=4 or has_target(x[1:]) for x in payload['evidence']['sources'])
+                    or has_target(payload['evidence']['capture_windows'])
+                    or has_target({k:v for k,v in payload.items() if k!='evidence'})):
+                    raise ConflictError('reviewed projection has substantive dependencies')
         for item in targets:
             conn.execute('INSERT INTO memory_quarantined_sources VALUES (?,?)', (tenant, item['source_id']))
             conn.execute('INSERT INTO memory_maintenance_exclusions VALUES (?,?,?,?,?)',
