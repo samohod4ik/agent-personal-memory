@@ -15,6 +15,32 @@ def evidence(source, task, value, *, axis='reply_length', at=1, version=1, scope
 
 
 class PreferencePolicyTests(TestCase):
+    def test_bounded_direct_grammar_for_two_axes_and_replacements(self):
+        cases=[
+            ('Please keep your replies concise',('reply_length','brief','correction')),
+            ('теперь всегда отвечай лаконично',('reply_length','brief','replace')),
+            ('Please keep responses detailed',('reply_length','detailed','correction')),
+            ('Пожалуйста, пиши развёрнуто',('reply_length','detailed','correction')),
+            ('For failed-test reports, please put the reproduction command before the diagnosis',('test_report','command','correction')),
+            ('For failed-test reports, put the diagnosis before the reproduction command',('test_report','reason','correction')),
+            ('Теперь всегда сначала команду',('test_report','command','replace')),
+            ('From now on always: reason first',('test_report','reason','replace')),
+        ]
+        for text,expected in cases:
+            with self.subTest(text=text):self.assertEqual(classify_preference_text(text),expected)
+        for text in ('Do not keep your replies concise',
+                     'Please keep your replies concise only this time',
+                     'For this project please keep your replies concise',
+                     'She said: "Please keep your replies concise"',
+                     'Please keep your replies concise or detailed',
+                     'теперь всегда не отвечай лаконично',
+                     'теперь всегда отвечай лаконично только здесь',
+                     'For this project, put the diagnosis before the reproduction command',
+                     'For failed-test reports, do not put the diagnosis before the reproduction command',
+                     'For this report only, put the diagnosis before the reproduction command',
+                     '"For failed-test reports, put the diagnosis before the reproduction command"'):
+            with self.subTest(text=text):self.assertIsNone(classify_preference_text(text))
+
     def test_pilot_dev_report_order_phrases_are_narrow_and_task_bound(self):
         command='Put the reproduction command before the diagnosis.'
         reason='For failed-test reports, now put the diagnosis first.'

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from itertools import groupby
+import re
 
 
 _VALUES = {'reply_length': frozenset({'brief', 'detailed'}), 'test_report': frozenset({'command', 'reason'})}
@@ -15,6 +16,29 @@ _PHRASES = {
     ('reply_length', 'detailed'): frozenset({'пиши подробно', 'отвечай подробно', 'подробнее', 'дай более подробный ответ', 'more detail', 'be detailed'}),
     ('test_report', 'command'): frozenset({'сначала команду', 'команду сначала', 'в отчете об ошибке теста сначала покажи команду', 'command first', 'put the reproduction command before the diagnosis'}),
     ('test_report', 'reason'): frozenset({'сначала причину', 'причину сначала', 'в отчете об ошибке теста сначала укажи причину', 'reason first', 'for failed-test reports, now put the diagnosis first'}),
+}
+
+# Complete direct utterances only.  Full matching rejects qualifications,
+# quotation, negation and combined choices instead of guessing their scope.
+_GRAMMAR = {
+    ('reply_length','brief'): (
+        r'(?:пожалуйста,? )?(?:пиши|отвечай) (?:кратко|короче|лаконично)',
+        r'(?:please )?keep (?:your )?(?:replies|responses) (?:concise|brief|short)',
+        r'(?:please )?(?:reply|respond|answer) (?:concisely|briefly)',
+    ),
+    ('reply_length','detailed'): (
+        r'(?:пожалуйста,? )?(?:пиши|отвечай) (?:подробно|развернуто)',
+        r'(?:please )?keep (?:your )?(?:replies|responses) detailed',
+        r'(?:please )?(?:reply|respond|answer) (?:in detail|thoroughly)',
+    ),
+    ('test_report','command'): (
+        r'(?:for (?:failed-test|failed test|failing-test) reports, )?(?:please )?put (?:the )?reproduction command before (?:the )?diagnosis',
+        r'(?:пожалуйста,? )?(?:сначала команду|команду сначала)',
+    ),
+    ('test_report','reason'): (
+        r'(?:for (?:failed-test|failed test|failing-test) reports, )?(?:please )?put (?:the )?diagnosis before (?:the )?reproduction command',
+        r'(?:пожалуйста,? )?(?:сначала причину|причину сначала)',
+    ),
 }
 
 
@@ -47,8 +71,10 @@ def classify_preference_text(source_text: str) -> tuple[str, str, str] | None:
     if prefix is not None:
         kind = 'replace'
         text = text[len(prefix):]
-    matches = [(axis, value, kind) for (axis, value), phrases in _PHRASES.items() if text in phrases]
-    return matches[0] if len(matches) == 1 else None
+    matches = {(axis, value, kind) for (axis, value), phrases in _PHRASES.items() if text in phrases}
+    matches.update((axis,value,kind) for (axis,value),patterns in _GRAMMAR.items()
+                   if any(re.fullmatch(pattern,text) for pattern in patterns))
+    return next(iter(matches)) if len(matches) == 1 else None
 
 
 def evidence_from_verified_source(source: str, version: int, text: str, proof: dict) -> PreferenceEvidence | None:
