@@ -64,8 +64,8 @@ pip install "git+ssh://git@github.com/samohod4ik/agent-personal-memory.git"
 
 ### Upgrading from 0.1.x / 0.2.x
 
-The additive v4/v5→v13 schema migration runs automatically on first open and is
-idempotent — but a database migrated to v13 **cannot** be opened by older
+The additive v4/v5→v15 schema migration runs automatically on first open and is
+idempotent — but a database migrated to v15 **cannot** be opened by older
 builds. Back up `<data_dir>` before upgrading. To get stemmed FTS
 ranking, rebuild the derived index once per tenant with
 `build_claim_fts_index` — until then `rank_claims_fts` falls back to
