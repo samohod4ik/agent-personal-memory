@@ -18,6 +18,7 @@ class PreferenceDecisionTests(TestCase):
         self.tmp=TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
         self.store=apm.PersonalMemoryStore(self.tmp.name); self.actor=apm.Actor('bb','owner')
         self.now=datetime.now(timezone.utc).replace(microsecond=0)
+        self.auto_contexts={}
 
     def event(self, seq, order, text, task=None, revoke=None, retention=30):
         row=apm.record_turn(self.actor,event_id=f'bb-thr_test-thr_test:user-seed:{seq}',text=text,
@@ -28,6 +29,112 @@ class PreferenceDecisionTests(TestCase):
         if revoke: proof['preference_revoke']={'axis':revoke}
         self.assertTrue(attach_owner_attestation(self.actor,row['source_id'],row['version'],proof,store=self.store))
         return (row['source_id'],row['version'],proof)
+
+    def automatic(self, seq, order, task):
+        text='Please be brief'
+        thread=f'thr_t{seq}'
+        root=apm.record_turn(self.actor,event_id=f'bb-{thread}-{thread}:user-seed:1',text=f'Synthetic task {seq}',
+            occurred_at=self.now.isoformat(),session_id=thread,policy=apm.CapturePolicy(True),store=self.store)
+        answer=apm.record_turn(self.actor,event_id=f'bb-{thread}-{thread}:assistant:item',text=f'Synthetic answer {seq}',role='assistant',origin='imported',
+            occurred_at=self.now.isoformat(),session_id=thread,policy=apm.CapturePolicy(True),store=self.store)
+        row=apm.record_turn(self.actor,event_id=f'bb-{thread}-{thread}:user-seed:{seq}',text=text,
+            occurred_at=self.now.isoformat(),session_id=thread,policy=apm.CapturePolicy(True),store=self.store)
+        proof={'server_id':'srv','source_event_id':f'event-{seq}','sequence':seq,'ingress_order':order,
+               'text_sha256':hashlib.sha256(text.encode()).hexdigest(),'created_at_ms':int(self.now.timestamp()*1000),
+               'automatic_context':{'rootEventId':task,'answerEventId':f'answer-{seq}','rootSequence':1,'answerSequence':2}}
+        self.assertTrue(attach_owner_attestation(self.actor,row['source_id'],row['version'],proof,store=self.store))
+        self.auto_contexts[(row['source_id'],row['version'])]={'root':[root['source_id'],root['version']],
+                                                                'answer':[answer['source_id'],answer['version']]}
+        return (row['source_id'],row['version'],proof)
+
+    def test_distinct_semantic_pair_qualifies_exact_versions_and_forget_revokes(self):
+        one=self.automatic(5,1,'task-one');two=self.automatic(6,2,'task-two')
+        refs=[[one[0],one[1]],[two[0],two[1]]]
+        contexts=[self.auto_contexts[tuple(ref)] for ref in refs]
+        with self.assertRaises(apm.ConflictError):
+            commit_decision(self.actor,'reply_length','srv',[one,two],expected_boundary=None,
+                            automatic_pairs=[{'verdict':'same','sources':refs,'contexts':contexts,'trace_sha256':'a'*64}],store=self.store)
+        result=commit_decision(self.actor,'reply_length','srv',[one,two],expected_boundary=None,
+                               automatic_pairs=[{'verdict':'distinct','sources':refs,'contexts':contexts,'trace_sha256':'a'*64}],store=self.store)
+        self.assertEqual(result['value'],'brief')
+        snapshot=snapshot_preferences(self.actor,server_id='srv',store=self.store)
+        self.assertEqual(len(snapshot['reply_length']['entries']),2)
+        self.store.erase_source(self.actor,one[0])
+        self.assertIsNone(snapshot_preferences(self.actor,server_id='srv',store=self.store)['reply_length']['state'])
+
+    def test_only_proven_alternative_pair_survives_targeted_invalidation(self):
+        from agent_personal_memory.preference_decisions import erase_dependent_decisions_on
+        a,b,c,d=[self.automatic(seq,seq,f'task-{seq}') for seq in (5,6,7,8)]
+        pair=lambda x,y:{'verdict':'distinct','sources':[[x[0],x[1]],[y[0],y[1]]],
+                         'contexts':[self.auto_contexts[(x[0],x[1])],self.auto_contexts[(y[0],y[1])]],'trace_sha256':'a'*64}
+        result=commit_decision(self.actor,'reply_length','srv',[a,b,c,d],expected_boundary=None,
+                               automatic_pairs=[pair(a,b),pair(c,d)],store=self.store)
+        self.assertEqual(result['value'],'brief')
+        with self.store._tx() as conn:
+            tenant=self.store._ensure_principal_on(conn,self.actor)
+            erase_dependent_decisions_on(self.store,conn,tenant,a[0],preserve_history=True)
+        state=snapshot_preferences(self.actor,server_id='srv',store=self.store)['reply_length']['state']
+        self.assertEqual(state['value'],'brief');self.assertEqual(len(state['automatic_pairs']),1)
+        with self.store._tx() as conn:
+            tenant=self.store._ensure_principal_on(conn,self.actor)
+            erase_dependent_decisions_on(self.store,conn,tenant,c[0],preserve_history=True)
+        self.assertIsNone(snapshot_preferences(self.actor,server_id='srv',store=self.store)['reply_length']['state'])
+
+    def test_semantic_pair_requires_current_context_versions_and_forget(self):
+        one=self.automatic(5,1,'task-one');two=self.automatic(6,2,'task-two')
+        refs=[[one[0],one[1]],[two[0],two[1]]];contexts=[self.auto_contexts[tuple(ref)] for ref in refs]
+        pair={'verdict':'distinct','sources':refs,'contexts':contexts,'trace_sha256':'a'*64}
+        bad={**pair,'contexts':[contexts[1],contexts[0]]}
+        with self.assertRaises(apm.ConflictError):
+            commit_decision(self.actor,'reply_length','srv',[one,two],expected_boundary=None,automatic_pairs=[bad],store=self.store)
+        result=commit_decision(self.actor,'reply_length','srv',[one,two],expected_boundary=None,automatic_pairs=[pair],store=self.store)
+        self.assertEqual(result['value'],'brief')
+        self.store.erase_source(self.actor,contexts[0]['root'][0])
+        self.assertIsNone(snapshot_preferences(self.actor,server_id='srv',store=self.store)['reply_length']['state'])
+
+    def test_task_only_clarification_invalidates_exact_support_and_survives_restart(self):
+        from agent_personal_memory.preference_decisions import invalidate_automatic_clarification
+        one=self.automatic(5,1,'task-one');two=self.automatic(6,2,'task-two')
+        refs=[[one[0],one[1]],[two[0],two[1]]]
+        pair={'verdict':'distinct','sources':refs,'contexts':[self.auto_contexts[tuple(ref)] for ref in refs],'trace_sha256':'a'*64}
+        commit_decision(self.actor,'reply_length','srv',[one,two],expected_boundary=None,automatic_pairs=[pair],store=self.store)
+        text='Это было только для той задачи';thread='thr_t5'
+        item=apm.record_turn(self.actor,event_id=f'bb-{thread}-{thread}:user-seed:9',text=text,
+            occurred_at=self.now.isoformat(),session_id=thread,policy=apm.CapturePolicy(True),store=self.store)
+        proof={'server_id':'srv','source_event_id':'clarification','sequence':9,'ingress_order':9,
+               'text_sha256':hashlib.sha256(text.encode()).hexdigest(),'created_at_ms':int(self.now.timestamp()*1000),
+               'automatic_context':{'rootEventId':one[2]['source_event_id'],'answerEventId':'clarification-answer','rootSequence':5,'answerSequence':7}}
+        self.assertTrue(attach_owner_attestation(self.actor,item['source_id'],item['version'],proof,store=self.store))
+        result=invalidate_automatic_clarification(self.actor,'srv',one[0],one[1],item['source_id'],item['version'],proof,store=self.store)
+        self.assertEqual(result['status'],'invalidated')
+        self.assertEqual(read_watermark(self.actor,'reply_length',server_id='srv',store=self.store),9)
+        self.assertIsNone(snapshot_preferences(self.actor,server_id='srv',store=self.store)['reply_length']['state'])
+        self.store=apm.PersonalMemoryStore(self.tmp.name)
+        self.store.erase_source(self.actor,item['source_id'])
+        self.assertEqual(read_watermark(self.actor,'reply_length',server_id='srv',store=self.store),9)
+        self.assertIsNone(snapshot_preferences(self.actor,server_id='srv',store=self.store)['reply_length']['state'])
+
+    def test_task_only_clarification_preserves_other_proven_pair(self):
+        from agent_personal_memory.preference_decisions import invalidate_automatic_clarification
+        a,b,c,d=[self.automatic(seq,seq,f'task-{seq}') for seq in (5,6,7,8)]
+        pair=lambda x,y:{'verdict':'distinct','sources':[[x[0],x[1]],[y[0],y[1]]],
+                         'contexts':[self.auto_contexts[(x[0],x[1])],self.auto_contexts[(y[0],y[1])]],'trace_sha256':'a'*64}
+        commit_decision(self.actor,'reply_length','srv',[a,b,c,d],expected_boundary=None,
+                        automatic_pairs=[pair(a,b),pair(c,d)],store=self.store)
+        text='Это было только для той задачи';thread='thr_t5'
+        item=apm.record_turn(self.actor,event_id=f'bb-{thread}-{thread}:user-seed:10',text=text,
+            occurred_at=self.now.isoformat(),session_id=thread,policy=apm.CapturePolicy(True),store=self.store)
+        proof={'server_id':'srv','source_event_id':'clarification','sequence':10,'ingress_order':10,
+               'text_sha256':hashlib.sha256(text.encode()).hexdigest(),'created_at_ms':int(self.now.timestamp()*1000),
+               'automatic_context':{'rootEventId':a[2]['source_event_id'],'answerEventId':'clarification-answer','rootSequence':5,'answerSequence':7}}
+        self.assertTrue(attach_owner_attestation(self.actor,item['source_id'],item['version'],proof,store=self.store))
+        result=invalidate_automatic_clarification(self.actor,'srv',a[0],a[1],item['source_id'],item['version'],proof,store=self.store)
+        self.assertEqual(result['status'],'invalidated')
+        state=snapshot_preferences(self.actor,server_id='srv',store=self.store)['reply_length']['state']
+        self.assertEqual(state['value'],'brief');self.assertEqual(state['boundary'],10)
+        self.assertEqual(state['automatic_pairs'],[pair(c,d)])
+        self.store=apm.PersonalMemoryStore(self.tmp.name)
+        self.assertEqual(snapshot_preferences(self.actor,server_id='srv',store=self.store)['reply_length']['state']['value'],'brief')
 
     def test_atomic_decision_reset_and_history(self):
         one=self.event(5,1,'Пиши кратко','task-1'); two=self.event(6,2,'Пиши кратко','task-2')

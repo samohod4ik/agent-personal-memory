@@ -44,6 +44,30 @@ class OwnerAttestationTests(TestCase):
         self.assertIsNone(evidence_from_verified_source(self.item['source_id'],self.item['version'],'Please be brief',proof))
         bad={**proof,'automatic_context':{**context,'answerSequence':5}}
         self.assertFalse(attach_owner_attestation(self.actor,self.item['source_id'],self.item['version'],bad,store=self.store))
+    def test_automatic_candidates_are_live_version_bound_and_disappear_after_forget(self):
+        from agent_personal_memory.preference_decisions import snapshot_automatic_candidates
+        text='Please be brief'
+        item=apm.record_turn(self.actor,event_id='bb-thr_test-thr_test:user-seed:6',text=text,
+            occurred_at=self.occurred,session_id='thr_test',store=self.store,policy=apm.CapturePolicy(True))
+        proof={**self.proof,'source_event_id':'correction','sequence':6,'text_sha256':hashlib.sha256(text.encode()).hexdigest(),
+               'automatic_context':{'rootEventId':'root','answerEventId':'answer','rootSequence':1,'answerSequence':3}}
+        self.assertTrue(attach_owner_attestation(self.actor,item['source_id'],item['version'],proof,store=self.store))
+        rows=snapshot_automatic_candidates(self.actor,server_id='srv_test',store=self.store)
+        self.assertEqual(len(rows),1);self.assertEqual(rows[0]['source_id'],item['source_id'])
+        self.store.erase_source(self.actor,item['source_id'])
+        self.assertEqual(snapshot_automatic_candidates(self.actor,server_id='srv_test',store=self.store),[])
+    def test_task_only_clarification_snapshot_is_live_and_not_a_vote(self):
+        from agent_personal_memory.preference_decisions import snapshot_automatic_clarifications
+        text='Это было только для той задачи'
+        item=apm.record_turn(self.actor,event_id='bb-thr_test-thr_test:user-seed:6',text=text,
+            occurred_at=self.occurred,session_id='thr_test',store=self.store,policy=apm.CapturePolicy(True))
+        proof={**self.proof,'source_event_id':'clarification','sequence':6,'text_sha256':hashlib.sha256(text.encode()).hexdigest(),
+               'automatic_context':{'rootEventId':'root','answerEventId':'answer','rootSequence':1,'answerSequence':3}}
+        self.assertTrue(attach_owner_attestation(self.actor,item['source_id'],item['version'],proof,store=self.store))
+        rows=snapshot_automatic_clarifications(self.actor,server_id='srv_test',store=self.store)
+        self.assertEqual(len(rows),1);self.assertEqual(rows[0]['source_id'],item['source_id'])
+        self.store.erase_source(self.actor,item['source_id'])
+        self.assertEqual(snapshot_automatic_clarifications(self.actor,server_id='srv_test',store=self.store),[])
     def test_source_forget_destroys_attestation_and_key(self):
         self.assertTrue(attach_owner_attestation(self.actor,self.item['source_id'],self.item['version'],self.proof,store=self.store))
         self.store.erase_source(self.actor,self.item['source_id'])
