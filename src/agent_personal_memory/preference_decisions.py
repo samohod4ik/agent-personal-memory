@@ -85,21 +85,21 @@ def snapshot_automatic_clarifications(actor, *, server_id, store):
 
 
 def _snapshot_automatic_sources(actor, *, server_id, store, clarifications):
-    from .preference_policy import classify_preference_text
+    from .preference_policy import classify_preference_text,is_task_only_clarification
     if actor.platform != 'bb' or not isinstance(server_id,str) or not server_id:
         raise ValueError('BB actor and trusted server required')
     with store._tx() as conn:
         tenant=store._ensure_principal_on(conn,actor); result=[]
         for row in conn.execute('SELECT source_id,version FROM memory_owner_attestations WHERE tenant_id=?',(tenant,)):
             sid,version=row['source_id'],row['version']
+            if not clarifications and conn.execute('SELECT 1 FROM memory_task_only_sources WHERE tenant_id=? AND source_id=? AND version=?',(tenant,sid,version)).fetchone():continue
             _,proof,metadata=_evidence_on(store,conn,tenant,sid,version,server_id)
             if not proof or not proof.get('automatic_context') or proof.get('task'):continue
             source=_source_on(store,conn,tenant,sid,version)
             if not source:continue
             text=source[1].decode('utf-8'); classified=classify_preference_text(text)
-            normalized=' '.join(text.casefold().replace('ё','е').strip().rstrip('.!?').split())
             if clarifications:
-                if normalized not in {'это было только для той задачи','that was only for that task'}:continue
+                if not is_task_only_clarification(text):continue
             elif not classified or classified[2]!='correction':continue
             entry={'source_id':sid,'version':version,'text':text,'proof':proof,'session_id':metadata['session_id']}
             if not clarifications:entry.update(axis=classified[0],value=classified[1])
@@ -126,6 +126,8 @@ def _evidence_on(store, conn, tenant, source_id, version, server_id):
 def _automatic_evidence_on(store,conn,tenant,source_id,version,server_id):
     """Convert a live causal receipt only inside an independently qualified pair."""
     _,proof,metadata=_evidence_on(store,conn,tenant,source_id,version,server_id)
+    if conn.execute('SELECT 1 FROM memory_task_only_sources WHERE tenant_id=? AND source_id=? AND version=?',(tenant,source_id,version)).fetchone():
+        return None,proof,metadata
     if not proof or proof.get('task') or not proof.get('automatic_context'):
         return None,proof,metadata
     source=_source_on(store,conn,tenant,source_id,version)
@@ -349,7 +351,7 @@ def invalidate_automatic_clarification(actor, server_id, target_source, target_v
     The caller must reverify both BB receipts and the clarification's causal
     context under the host publication guard before invoking this operation.
     """
-    from .preference_policy import classify_preference_text
+    from .preference_policy import classify_preference_text,is_task_only_clarification
     if actor.platform!='bb' or not isinstance(server_id,str) or not server_id:
         raise ValueError('BB actor and trusted server required')
     with store._tx() as conn:
@@ -360,10 +362,9 @@ def invalidate_automatic_clarification(actor, server_id, target_source, target_v
         _,stored,clarification_meta=_evidence_on(store,conn,tenant,clarification_source,clarification_version,server_id)
         if not target or not target_proof or not clarification or stored!=clarification_proof:
             raise ConflictError('clarification source changed')
-        normalized=' '.join(clarification[1].decode('utf-8').casefold().replace('ё','е').strip().rstrip('.!?').split())
         context=stored.get('automatic_context')
         classified=classify_preference_text(target[1].decode('utf-8'))
-        if (normalized not in {'это было только для той задачи','that was only for that task'}
+        if (not is_task_only_clarification(clarification[1].decode('utf-8'))
                 or not context or context['rootEventId']!=target_proof['source_event_id']
                 or context['rootSequence']!=target_proof['sequence']
                 or target_meta['session_id']!=clarification_meta['session_id']
@@ -373,8 +374,11 @@ def invalidate_automatic_clarification(actor, server_id, target_source, target_v
         history=_history_on(store,conn,tenant,slot,server_id)
         current=history[-1] if history and history[-1]['boundary']==boundary and history[-1].get('active',True) else None
         ref=[target_source,target_version]
-        if not current or not any(ref in pair['sources'] for pair in current.get('automatic_pairs',[])):
+        if conn.execute('SELECT 1 FROM memory_task_only_sources WHERE tenant_id=? AND source_id=? AND version=?',(tenant,target_source,target_version)).fetchone():
             return {'status':'not_applied'}
+        conn.execute('INSERT INTO memory_task_only_sources VALUES (?,?,?)',(tenant,target_source,target_version))
+        if not current or not any(ref in pair['sources'] for pair in current.get('automatic_pairs',[])):
+            return {'status':'invalidated','axis':axis}
         erase_dependent_decisions_on(store,conn,tenant,target_source,preserve_history=True,source_version=target_version)
         new_boundary=max(boundary or 0,stored['ingress_order'])
         if boundary is None or new_boundary>boundary:

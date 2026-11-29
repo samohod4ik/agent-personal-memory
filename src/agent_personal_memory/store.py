@@ -61,7 +61,7 @@ from .validation import (
 
 logger = logging.getLogger("plugins.personal-memory")
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 
 _CREATE_SCHEMA_SQL = (
     """
@@ -678,6 +678,10 @@ class PersonalMemoryStore:
                         PRIMARY KEY(tenant_id,claim_id,claim_version,source_id,source_version),
                         FOREIGN KEY(claim_id) REFERENCES memory_claims(id),
                         FOREIGN KEY(source_id) REFERENCES memory_sources(id))""")
+                if current < 14:
+                    conn.execute("""CREATE TABLE IF NOT EXISTS memory_task_only_sources (
+                        tenant_id TEXT NOT NULL, source_id TEXT NOT NULL, version INTEGER NOT NULL,
+                        PRIMARY KEY(tenant_id,source_id,version), FOREIGN KEY(source_id) REFERENCES memory_sources(id))""")
                 if current < self.SCHEMA_VERSION:
                     conn.execute(
                         "INSERT OR REPLACE INTO memory_schema(id, version) VALUES (1, ?)",
@@ -3304,6 +3308,7 @@ class PersonalMemoryStore:
         purge_projections_on(self, conn, tenant_id, utcnow_iso())
         conn.execute("UPDATE memory_journal SET redacted=1 WHERE tenant_id=? AND source_id=?", (tenant_id, source_id))
         conn.execute("DELETE FROM memory_maintenance_exclusions WHERE tenant_id=? AND source_id=?", (tenant_id, source_id))
+        conn.execute("DELETE FROM memory_task_only_sources WHERE tenant_id=? AND source_id=?", (tenant_id, source_id))
         conn.execute("DELETE FROM memory_relations WHERE tenant_id=? AND source_id=?", (tenant_id, source_id))
         dependents = [
             str(row["claim_id"])

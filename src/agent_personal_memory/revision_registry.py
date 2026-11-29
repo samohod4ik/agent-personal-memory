@@ -188,6 +188,7 @@ class RevisionRegistry:
         lineages = grouped('SELECT * FROM memory_source_lineage ORDER BY source_id', 1)
         quarantined = grouped('SELECT * FROM memory_quarantined_sources ORDER BY source_id', 1)
         exclusions = grouped('SELECT * FROM memory_maintenance_exclusions ORDER BY source_id', 1)
+        task_only = grouped('SELECT * FROM memory_task_only_sources ORDER BY source_id,version', 1)
         attestations = grouped('SELECT * FROM memory_owner_attestations ORDER BY source_id,version', 1)
         attestation_keys = grouped("SELECT * FROM memory_keys WHERE entity_kind='owner_attestation' ORDER BY entity_id,version", 3)
         previous_sources = self.entries[-1]['state']['sources'] if self.entries else {}
@@ -200,7 +201,7 @@ class RevisionRegistry:
             kind = (previous_sources.get(sid, {}).get('kind') if deleted is not None else None) or self._mac(['kind', row[2]])
             sources[sid] = {'tenant': tenant, 'revision': max((row[3] for row in versions), default=0),
                             'event': event_hash, 'lookup': lookup, 'kind': kind, 'deleted': deleted is not None,
-                            'digest': self._mac([[_cell(v, self.key) for v in row], versions, journal, source_keys.get(sid, []), lineages.get(sid, []), quarantined.get(sid, []) + attestations.get(sid, []) + attestation_keys.get(sid, []) + exclusions.get(sid, []), capture_generations.get(sid, [])])}
+                            'digest': self._mac([[_cell(v, self.key) for v in row], versions, journal, source_keys.get(sid, []), lineages.get(sid, []), quarantined.get(sid, []) + attestations.get(sid, []) + attestation_keys.get(sid, []) + exclusions.get(sid, []) + task_only.get(sid, []), capture_generations.get(sid, [])])}
         claim_versions = grouped('SELECT * FROM memory_claim_versions ORDER BY claim_id,version', 1)
         claim_keys = grouped("SELECT * FROM memory_keys WHERE entity_kind='claim' ORDER BY entity_id,version", 3)
         supports = grouped('SELECT * FROM memory_support ORDER BY claim_id,id', 2)
@@ -328,7 +329,7 @@ def _restore_locked(candidate: Path, registry: RevisionRegistry, output: Path) -
                 if destination.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
                     raise RegistryError('candidate database failed integrity check')
                 version = destination.execute('SELECT version FROM memory_schema WHERE id=1').fetchone()
-                if version is None or version[0] not in (6, 7, 8, 9, 10, 11, 12, 13):
+                if version is None or version[0] not in (6, 7, 8, 9, 10, 11, 12, 13, 14):
                     raise RegistryError('candidate schema requires separate migration')
                 destination.execute('BEGIN IMMEDIATE')
                 if version[0] == 6:
@@ -346,6 +347,9 @@ def _restore_locked(candidate: Path, registry: RevisionRegistry, output: Path) -
                 if version[0] < 13:
                     destination.execute('CREATE TABLE IF NOT EXISTS memory_claim_authorizations (tenant_id TEXT NOT NULL, claim_id TEXT NOT NULL, claim_version INTEGER NOT NULL, source_id TEXT NOT NULL, source_version INTEGER NOT NULL, active INTEGER NOT NULL DEFAULT 1, PRIMARY KEY(tenant_id,claim_id,claim_version,source_id,source_version), FOREIGN KEY(claim_id) REFERENCES memory_claims(id), FOREIGN KEY(source_id) REFERENCES memory_sources(id))')
                     destination.execute('UPDATE memory_schema SET version=13 WHERE id=1')
+                if version[0] < 14:
+                    destination.execute('CREATE TABLE IF NOT EXISTS memory_task_only_sources (tenant_id TEXT NOT NULL, source_id TEXT NOT NULL, version INTEGER NOT NULL, PRIMARY KEY(tenant_id,source_id,version), FOREIGN KEY(source_id) REFERENCES memory_sources(id))')
+                    destination.execute('UPDATE memory_schema SET version=14 WHERE id=1')
                 actual = registry.snapshot(destination)
                 if actual['store'] != desired['store'] or actual['principals'] != desired['principals']:
                     raise RegistryError('actor metadata changed or is unavailable')
@@ -427,6 +431,7 @@ def _restore_locked(candidate: Path, registry: RevisionRegistry, output: Path) -
                     destination.execute("UPDATE memory_source_versions SET snapshot_enc=NULL,locator_enc=NULL,metadata_enc=NULL,content_hash='',deletion_state='deleted' WHERE source_id=?", (sid,))
                     destination.execute("DELETE FROM memory_keys WHERE entity_kind IN ('source','owner_attestation') AND entity_id=?", (sid,))
                     destination.execute('DELETE FROM memory_owner_attestations WHERE source_id=?', (sid,))
+                    destination.execute('DELETE FROM memory_task_only_sources WHERE source_id=?', (sid,))
                     destination.execute("UPDATE memory_sources SET deleted_at=?,keyed_lookup_hash='' WHERE id=?", (now, sid))
                     destination.execute('UPDATE memory_journal SET redacted=1 WHERE source_id=?', (sid,))
                     destination.execute('DELETE FROM memory_source_lineage WHERE source_id=? OR parent_source_id=?', (sid, sid))

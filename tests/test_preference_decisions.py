@@ -136,6 +136,45 @@ class PreferenceDecisionTests(TestCase):
         self.store=apm.PersonalMemoryStore(self.tmp.name)
         self.assertEqual(snapshot_preferences(self.actor,server_id='srv',store=self.store)['reply_length']['state']['value'],'brief')
 
+    def test_task_only_before_promotion_stays_excluded_after_clarification_forget(self):
+        from agent_personal_memory.preference_decisions import invalidate_automatic_clarification
+        one=self.automatic(5,1,'task-one');two=self.automatic(6,2,'task-two')
+        text='Это было только для той задачи';thread='thr_t5'
+        item=apm.record_turn(self.actor,event_id=f'bb-{thread}-{thread}:user-seed:9',text=text,
+            occurred_at=self.now.isoformat(),session_id=thread,policy=apm.CapturePolicy(True),store=self.store)
+        proof={'server_id':'srv','source_event_id':'clarification','sequence':9,'ingress_order':9,
+               'text_sha256':hashlib.sha256(text.encode()).hexdigest(),'created_at_ms':int(self.now.timestamp()*1000),
+               'automatic_context':{'rootEventId':one[2]['source_event_id'],'answerEventId':'answer','rootSequence':5,'answerSequence':7}}
+        self.assertTrue(attach_owner_attestation(self.actor,item['source_id'],item['version'],proof,store=self.store))
+        self.assertEqual(invalidate_automatic_clarification(self.actor,'srv',one[0],one[1],item['source_id'],item['version'],proof,store=self.store)['status'],'invalidated')
+        self.store.erase_source(self.actor,item['source_id']);self.store=apm.PersonalMemoryStore(self.tmp.name)
+        refs=[[one[0],one[1]],[two[0],two[1]]]
+        pair={'verdict':'distinct','sources':refs,'contexts':[self.auto_contexts[tuple(ref)] for ref in refs],'trace_sha256':'a'*64}
+        with self.assertRaises(apm.ConflictError):
+            commit_decision(self.actor,'reply_length','srv',[one,two],expected_boundary=None,automatic_pairs=[pair],store=self.store)
+        self.store.erase_source(self.actor,one[0])
+        with self.store._tx() as conn:
+            self.assertEqual(conn.execute('SELECT count(*) FROM memory_task_only_sources WHERE source_id=?',(one[0],)).fetchone()[0],0)
+
+    def test_task_only_marker_reconciles_stale_restore(self):
+        from agent_personal_memory.preference_decisions import invalidate_automatic_clarification,snapshot_automatic_candidates
+        root=Path(self.tmp.name);data=root/'guarded';registry=root/'registry';snapshot=root/'snapshot'
+        self.store=apm.PersonalMemoryStore(data,registry_dir=registry,registry_initialize=True)
+        one=self.automatic(5,1,'task-one');two=self.automatic(6,2,'task-two')
+        text='Это было только для той задачи';thread='thr_t5'
+        item=apm.record_turn(self.actor,event_id=f'bb-{thread}-{thread}:user-seed:9',text=text,
+            occurred_at=self.now.isoformat(),session_id=thread,policy=apm.CapturePolicy(True),store=self.store)
+        proof={'server_id':'srv','source_event_id':'clarification','sequence':9,'ingress_order':9,
+               'text_sha256':hashlib.sha256(text.encode()).hexdigest(),'created_at_ms':int(self.now.timestamp()*1000),
+               'automatic_context':{'rootEventId':one[2]['source_event_id'],'answerEventId':'answer','rootSequence':5,'answerSequence':7}}
+        self.assertTrue(attach_owner_attestation(self.actor,item['source_id'],item['version'],proof,store=self.store))
+        shutil.copytree(data,snapshot)
+        invalidate_automatic_clarification(self.actor,'srv',one[0],one[1],item['source_id'],item['version'],proof,store=self.store)
+        shutil.rmtree(data);restore_snapshot(snapshot,registry,data)
+        restored=apm.PersonalMemoryStore(data,registry_dir=registry)
+        refs={(r['source_id'],r['version']) for r in snapshot_automatic_candidates(self.actor,server_id='srv',store=restored)}
+        self.assertNotIn((one[0],one[1]),refs);self.assertIn((two[0],two[1]),refs)
+
     def test_atomic_decision_reset_and_history(self):
         one=self.event(5,1,'Пиши кратко','task-1'); two=self.event(6,2,'Пиши кратко','task-2')
         result=commit_decision(self.actor,'reply_length','srv',[one,two],expected_boundary=None,store=self.store)

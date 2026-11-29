@@ -11,6 +11,15 @@ import re
 
 
 _VALUES = {'reply_length': frozenset({'brief', 'detailed'}), 'test_report': frozenset({'command', 'reason'})}
+
+def is_task_only_clarification(text):
+    if not isinstance(text,str):return False
+    normalized=' '.join(text.casefold().replace('ё','е').strip().rstrip('.!?').split())
+    return normalized in {
+        'это было только для той задачи', 'эта поправка относилась только к той задаче',
+        'эта поправка была только для той задачи', 'that was only for that task',
+        'that correction applied only to that task', 'that correction was only for that task',
+    }
 _PHRASES = {
     ('reply_length', 'brief'): frozenset({'пиши кратко', 'отвечай кратко', 'покороче', 'отвечай короче', 'пожалуйста, отвечай короче', 'be brief', 'shorter'}),
     ('reply_length', 'detailed'): frozenset({'пиши подробно', 'отвечай подробно', 'подробнее', 'дай более подробный ответ', 'more detail', 'be detailed'}),
