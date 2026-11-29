@@ -61,7 +61,7 @@ from .validation import (
 
 logger = logging.getLogger("plugins.personal-memory")
 
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 15
 
 _CREATE_SCHEMA_SQL = (
     """
@@ -682,6 +682,12 @@ class PersonalMemoryStore:
                     conn.execute("""CREATE TABLE IF NOT EXISTS memory_task_only_sources (
                         tenant_id TEXT NOT NULL, source_id TEXT NOT NULL, version INTEGER NOT NULL,
                         PRIMARY KEY(tenant_id,source_id,version), FOREIGN KEY(source_id) REFERENCES memory_sources(id))""")
+                if current < 15:
+                    conn.execute("""CREATE TABLE IF NOT EXISTS memory_semantic_jobs (
+                        tenant_id TEXT NOT NULL, job_key TEXT NOT NULL, source_a TEXT NOT NULL, version_a INTEGER NOT NULL,
+                        source_b TEXT NOT NULL, version_b INTEGER NOT NULL, state TEXT NOT NULL, verdict TEXT,
+                        PRIMARY KEY(tenant_id,job_key), FOREIGN KEY(source_a) REFERENCES memory_sources(id),
+                        FOREIGN KEY(source_b) REFERENCES memory_sources(id))""")
                 if current < self.SCHEMA_VERSION:
                     conn.execute(
                         "INSERT OR REPLACE INTO memory_schema(id, version) VALUES (1, ?)",
@@ -3309,6 +3315,8 @@ class PersonalMemoryStore:
         conn.execute("UPDATE memory_journal SET redacted=1 WHERE tenant_id=? AND source_id=?", (tenant_id, source_id))
         conn.execute("DELETE FROM memory_maintenance_exclusions WHERE tenant_id=? AND source_id=?", (tenant_id, source_id))
         conn.execute("DELETE FROM memory_task_only_sources WHERE tenant_id=? AND source_id=?", (tenant_id, source_id))
+        conn.execute("DELETE FROM memory_jobs WHERE tenant_id=? AND job_key IN (SELECT job_key FROM memory_semantic_jobs WHERE tenant_id=? AND (source_a=? OR source_b=?))", (tenant_id, tenant_id, source_id, source_id))
+        conn.execute("DELETE FROM memory_semantic_jobs WHERE tenant_id=? AND (source_a=? OR source_b=?)", (tenant_id, source_id, source_id))
         conn.execute("DELETE FROM memory_relations WHERE tenant_id=? AND source_id=?", (tenant_id, source_id))
         dependents = [
             str(row["claim_id"])

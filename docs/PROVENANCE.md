@@ -550,6 +550,7 @@ Post-merge-queue review round (`lanes/pm-oss-core`, reviewer sonnet5):
 | `src/agent_personal_memory/owner_attestation.py` | — | — | added | Encrypted version-bound host receipt cache; live revalidation required |
 | `src/agent_personal_memory/preference_watermarks.py` | — | — | added | Encrypted axis reset boundaries guarded by independent registry |
 | `src/agent_personal_memory/preference_decisions.py` | — | — | added | Transactional encrypted preference history and boundary updates |
+| `src/agent_personal_memory/semantic_jobs.py` | — | — | added | Durable exact-pair admission and outcome cache |
 | `src/agent_personal_memory/preference_frontiers.py` | — | — | added | Encrypted consent-scoped contiguous receipt frontier |
 | `tests/test_m1_diff_parity.py` | — | — | added | Original exhaustive and seeded synthetic parity checks against Python difflib |
 
@@ -570,6 +571,7 @@ Post-merge-queue review round (`lanes/pm-oss-core`, reviewer sonnet5):
 | `tests/test_legacy_auto_projection.py` | — | — | added | Legacy automatic promotion visibility, history and trusted reauthorization regressions |
 | `tests/test_preference_watermarks.py` | — | — | added | Boundary monotonicity, isolation, erasure and restore regressions |
 | `tests/test_preference_decisions.py` | — | — | added | Atomic verified decision, reset and history regressions |
+| `tests/test_semantic_jobs.py` | — | — | added | Admission, forget, and restore regressions |
 | `tests/test_preference_frontiers.py` | — | — | added | Consent epoch, frontier concurrency and restore regressions |
 | `tests/test_journal_reconciliation.py` | — | — | added | Original replay and capture lineage regressions from the BB pilot |
 | `bench/layered_bench.py` | — | — | added | Original layered-memory implementation, tests or documentation for #6 |

@@ -240,6 +240,9 @@ class RevisionRegistry:
                 'digest':self._mac(fingerprint)}
         jobs = {f'{row[0]}:{row[1]}': {'tenant': row[0], 'key': row[1], 'fingerprint': row[2], 'admitted': bool(row[6])}
                 for row in conn.execute('SELECT * FROM memory_jobs ORDER BY tenant_id,job_key')}
+        for row in conn.execute('SELECT tenant_id,job_key,source_a,version_a,source_b,version_b FROM memory_semantic_jobs'):
+            job=jobs.get(f'{row[0]}:{row[1]}')
+            if job is not None:job['semantic_sources']=[[row[2],row[3]],[row[4],row[5]]]
         for tenant in principals:
             derived_tables = {}
             for table in ('memory_projections', 'memory_jobs', 'memory_relations', 'memory_claim_links', 'memory_capture_days'):
@@ -329,7 +332,7 @@ def _restore_locked(candidate: Path, registry: RevisionRegistry, output: Path) -
                 if destination.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
                     raise RegistryError('candidate database failed integrity check')
                 version = destination.execute('SELECT version FROM memory_schema WHERE id=1').fetchone()
-                if version is None or version[0] not in (6, 7, 8, 9, 10, 11, 12, 13, 14):
+                if version is None or version[0] not in (6, 7, 8, 9, 10, 11, 12, 13, 14, 15):
                     raise RegistryError('candidate schema requires separate migration')
                 destination.execute('BEGIN IMMEDIATE')
                 if version[0] == 6:
@@ -350,6 +353,9 @@ def _restore_locked(candidate: Path, registry: RevisionRegistry, output: Path) -
                 if version[0] < 14:
                     destination.execute('CREATE TABLE IF NOT EXISTS memory_task_only_sources (tenant_id TEXT NOT NULL, source_id TEXT NOT NULL, version INTEGER NOT NULL, PRIMARY KEY(tenant_id,source_id,version), FOREIGN KEY(source_id) REFERENCES memory_sources(id))')
                     destination.execute('UPDATE memory_schema SET version=14 WHERE id=1')
+                if version[0] < 15:
+                    destination.execute('CREATE TABLE IF NOT EXISTS memory_semantic_jobs (tenant_id TEXT NOT NULL, job_key TEXT NOT NULL, source_a TEXT NOT NULL, version_a INTEGER NOT NULL, source_b TEXT NOT NULL, version_b INTEGER NOT NULL, state TEXT NOT NULL, verdict TEXT, PRIMARY KEY(tenant_id,job_key), FOREIGN KEY(source_a) REFERENCES memory_sources(id), FOREIGN KEY(source_b) REFERENCES memory_sources(id))')
+                    destination.execute('UPDATE memory_schema SET version=15 WHERE id=1')
                 actual = registry.snapshot(destination)
                 if actual['store'] != desired['store'] or actual['principals'] != desired['principals']:
                     raise RegistryError('actor metadata changed or is unavailable')
@@ -432,6 +438,7 @@ def _restore_locked(candidate: Path, registry: RevisionRegistry, output: Path) -
                     destination.execute("DELETE FROM memory_keys WHERE entity_kind IN ('source','owner_attestation') AND entity_id=?", (sid,))
                     destination.execute('DELETE FROM memory_owner_attestations WHERE source_id=?', (sid,))
                     destination.execute('DELETE FROM memory_task_only_sources WHERE source_id=?', (sid,))
+                    destination.execute('DELETE FROM memory_semantic_jobs WHERE source_a=? OR source_b=?', (sid,sid))
                     destination.execute("UPDATE memory_sources SET deleted_at=?,keyed_lookup_hash='' WHERE id=?", (now, sid))
                     destination.execute('UPDATE memory_journal SET redacted=1 WHERE source_id=?', (sid,))
                     destination.execute('DELETE FROM memory_source_lineage WHERE source_id=? OR parent_source_id=?', (sid, sid))
@@ -452,8 +459,14 @@ def _restore_locked(candidate: Path, registry: RevisionRegistry, output: Path) -
                         destination.execute(f'DELETE FROM {table} WHERE tenant_id=?', (tenant,))
                     for job in desired['jobs'].values():
                         if job['tenant'] == tenant and job['admitted']:
+                            refs=job.get('semantic_sources')
+                            if refs and not all(destination.execute('SELECT 1 FROM memory_sources WHERE tenant_id=? AND id=? AND deleted_at IS NULL',(tenant,ref[0])).fetchone() for ref in refs):
+                                continue
                             destination.execute("INSERT OR REPLACE INTO memory_jobs VALUES(?,?,?,'pending',0,'restored',1,0,0)",
                                                 (tenant, job['key'], job['fingerprint']))
+                            if refs:
+                                destination.execute("INSERT OR REPLACE INTO memory_semantic_jobs VALUES(?,?,?,?,?,?,'uncertain',NULL)",
+                                                    (tenant,job['key'],refs[0][0],refs[0][1],refs[1][0],refs[1][1]))
                     if destination.execute("SELECT 1 FROM sqlite_master WHERE name='memory_claim_fts_index'").fetchone():
                         destination.execute('DELETE FROM memory_claim_fts_index WHERE tenant_id=?', (tenant,))
                 destination.execute('CREATE TABLE IF NOT EXISTS memory_registry_binding (store_marker TEXT NOT NULL)')
