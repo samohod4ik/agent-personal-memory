@@ -77,6 +77,98 @@ class ConsolidationRecoveryTests(unittest.TestCase):
             self.assertEqual(result["reason"], "event_too_large")
             self.assertEqual(self.calls, 0)
 
+    def test_unpassable_day_is_skipped_only_for_matching_full_budget_and_input(self):
+        policy = apm.CapturePolicy(True, retention_days=3650)
+        apm.record_turn(self.actor, event_id="oversized", text="x" * 50000,
+                        occurred_at="2025-12-30T10:00:00Z", store=self.store, policy=policy)
+        apm.record_turn(self.actor, event_id="next-day", text="A small synthetic statement.",
+                        occurred_at="2025-12-31T10:00:00Z", store=self.store, policy=policy)
+        small = apm.ConsolidationBudget(max_input_tokens=8000)
+        large = apm.ConsolidationBudget(max_input_tokens=65536)
+        result = apm.consolidate_period(self.actor, period="day", start="2025-12-30",
+                                        store=self.store, adapter=self.judge, budget=small)
+        self.assertEqual((result['status'], result['reason']), ('budget_exhausted', 'event_too_large'))
+        with self.store._tx() as conn:
+            job = conn.execute("SELECT owner,calls,input_tokens,output_tokens FROM memory_jobs WHERE state='budget_event_too_large'").fetchone()
+            self.assertEqual(tuple(job), ('', 0, 0, 0))
+            from agent_personal_memory.layered_store import read_projection
+            tenant = self.store._ensure_principal_on(conn, self.actor)
+            row = conn.execute("SELECT * FROM memory_projections WHERE tenant_id=? AND period='__budget__'", (tenant,)).fetchone()
+            self.assertEqual(read_projection(self.store, conn, tenant, row),
+                             {'reason': 'event_too_large', 'terminal_input_limit': 8000})
+        self.store = apm.PersonalMemoryStore(self.store.data_dir)
+        periods = apm.pending_periods(self.actor, store=self.store, limit=1, budget=small)
+        self.assertEqual(periods, [{'period': 'day', 'start': '2025-12-31'}])
+        # A larger configured budget, or a caller unaware of this optional
+        # filtering, must still be able to discover and retry the day.
+        self.assertEqual(apm.pending_periods(self.actor, store=self.store, limit=1, budget=large)[0]['start'], '2025-12-30')
+        self.assertEqual(apm.pending_periods(self.actor, store=self.store, limit=1)[0]['start'], '2025-12-30')
+        retried = apm.consolidate_period(self.actor, period='day', start='2025-12-30',
+                                         store=self.store, adapter=self.judge, budget=large)
+        self.assertEqual(retried['status'], 'completed')
+        self.assertEqual(self.calls, 1)
+        apm.record_turn(self.actor, event_id='oversized', text='The edited event is short.',
+                        occurred_at='2025-12-30T10:00:00Z', store=self.store, policy=policy)
+        self.assertEqual(apm.pending_periods(self.actor, store=self.store, limit=1, budget=small)[0]['start'], '2025-12-30')
+        self.assertEqual(self.calls, 1)
+
+    def test_edit_unblocks_recorded_unpassable_day(self):
+        policy = apm.CapturePolicy(True, retention_days=3650)
+        kw = dict(event_id='oversized-edit', occurred_at='2025-12-30T10:00:00Z',
+                  store=self.store, policy=policy)
+        budget = apm.ConsolidationBudget(max_input_tokens=8000)
+        apm.record_turn(self.actor, text='x' * 50000, **kw)
+        result = apm.consolidate_period(self.actor, period='day', start='2025-12-30',
+                                        store=self.store, adapter=self.judge, budget=budget)
+        self.assertEqual(result['reason'], 'event_too_large')
+        apm.record_turn(self.actor, text='The edited event is short.', **kw)
+        self.assertEqual(apm.pending_periods(self.actor, store=self.store, limit=1, budget=budget)[0]['start'], '2025-12-30')
+        self.assertEqual(apm.consolidate_period(self.actor, period='day', start='2025-12-30',
+                         store=self.store, adapter=self.judge, budget=budget)['status'], 'completed')
+
+    def test_opaque_adapter_rejection_does_not_suppress_future_scheduling(self):
+        apm.record_turn(self.actor, event_id='opaque', text='A short synthetic event.',
+                        occurred_at='2025-12-30T10:00:00Z', store=self.store,
+                        policy=apm.CapturePolicy(True, retention_days=3650))
+        class OpaqueAdapter:
+            def prompt_fits(self, request):
+                return False
+            def __call__(self, request):
+                raise AssertionError('no invocation is allowed')
+        budget = apm.ConsolidationBudget(max_input_tokens=8000)
+        result = apm.consolidate_period(self.actor, period='day', start='2025-12-30',
+                                        store=self.store, adapter=OpaqueAdapter(), budget=budget)
+        self.assertEqual(result['reason'], 'event_too_large')
+        self.assertEqual(apm.pending_periods(self.actor, store=self.store, limit=1, budget=budget)[0]['start'], '2025-12-30')
+
+    def test_missing_terminal_budget_metadata_remains_schedulable(self):
+        apm.record_turn(self.actor, event_id='missing-marker', text='x' * 50000,
+                        occurred_at='2025-12-30T10:00:00Z', store=self.store,
+                        policy=apm.CapturePolicy(True, retention_days=3650))
+        budget = apm.ConsolidationBudget(max_input_tokens=8000)
+        result = apm.consolidate_period(self.actor, period='day', start='2025-12-30',
+                                        store=self.store, adapter=self.judge, budget=budget)
+        self.assertEqual(result['reason'], 'event_too_large')
+        with self.store._tx() as conn:
+            conn.execute("DELETE FROM memory_projections WHERE period='__budget__'")
+        self.assertEqual(apm.pending_periods(self.actor, store=self.store, limit=1, budget=budget)[0]['start'], '2025-12-30')
+        self.assertEqual(self.calls, 0)
+
+    def test_smaller_tick_remainder_does_not_block_the_next_full_tick(self):
+        apm.record_turn(self.actor, event_id='remainder', text='x' * 4000,
+                        occurred_at='2025-12-30T10:00:00Z', store=self.store,
+                        policy=apm.CapturePolicy(True, retention_days=3650))
+        remainder = apm.ConsolidationBudget(max_input_tokens=1000)
+        full = apm.ConsolidationBudget(max_input_tokens=8000)
+        result = apm.consolidate_period(self.actor, period='day', start='2025-12-30',
+                                        store=self.store, adapter=self.judge, budget=remainder)
+        self.assertEqual(result['reason'], 'event_too_large')
+        self.assertEqual(apm.pending_periods(self.actor, store=self.store, limit=1, budget=full)[0]['start'], '2025-12-30')
+        result = apm.consolidate_period(self.actor, period='day', start='2025-12-30',
+                                        store=self.store, adapter=self.judge, budget=full)
+        self.assertEqual(result['status'], 'completed')
+        self.assertEqual(self.calls, 1)
+
     def test_completed_batches_survive_budget_change(self):
         for i in range(30):
             apm.record_turn(self.actor, event_id=f"budget-{i}", text=f"Synthetic {i}. " + "x" * 500,

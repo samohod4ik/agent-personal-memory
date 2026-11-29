@@ -15,6 +15,7 @@ from datetime import date, datetime, time as day_time, timedelta, timezone as ut
 from typing import Callable
 
 from .auto_core import promote_reply_length_on
+from .crypto import NONCE_SIZE
 from .dreaming import operation_assessments, validate_reviews
 from .journal import journal_rows_on, event_on, stamp, zone, validate_statement_on, candidate_from_evidence_on
 from .layered import current_claims_on
@@ -167,6 +168,13 @@ def _release_admission(store, tenant, key, owner, fingerprint):
 
 _BATCH_ITEMS = 20
 _BATCH_PERIOD = "__batch__"
+_BUDGET_PERIOD = "__budget__"
+
+
+def _put_terminal_budget_on(store, conn, tenant, key, timezone, fingerprint, limit):
+    put_projection(store, conn, tenant, period=_BUDGET_PERIOD, start=key, timezone=timezone,
+                   fingerprint=fingerprint, payload={'reason': 'event_too_large',
+                                                     'terminal_input_limit': limit}, now=utcnow_iso())
 
 
 def _batch_contract(allow_reviews):
@@ -206,6 +214,15 @@ def _batched_period(actor, *, period, start, timezone, store, adapter, budget, a
         manifest_row = conn.execute("SELECT * FROM memory_projections WHERE tenant_id=? AND period=? AND start=? AND timezone=?", (tenant, _BATCH_PERIOD, manifest_key, timezone)).fetchone()
         manifest = read_projection(store, conn, tenant, manifest_row) if manifest_row and manifest_row['fingerprint'] == data['fingerprint'] else None
         if any(sum(len(row[k] or b'') for k in ('snapshot_enc', 'locator_enc', 'metadata_enc')) > budget.max_input_tokens + 256 for row in data['_rows']):
+            # A journal snapshot is the UTF-8 original encrypted with AES-GCM.
+            # Its plaintext alone cannot fit the serialized request if this
+            # lower bound exceeds the input limit; metadata and adapter-specific
+            # constraints alone do not prove that a later tick cannot fit.
+            if any(len(row['snapshot_enc'] or b'') - NONCE_SIZE - 16 > budget.max_input_tokens for row in data['_rows']):
+                conn.execute("INSERT OR REPLACE INTO memory_jobs VALUES(?,?,?,?,?,?,?,?,?)",
+                             (tenant, key, data['fingerprint'], 'budget_event_too_large', 0,
+                              '', 0, 0, 0))
+                _put_terminal_budget_on(store, conn, tenant, key, timezone, data['fingerprint'], budget.max_input_tokens)
             return {"status": "budget_exhausted", "reason": "event_too_large", "usage": usage}
         event_rows = data["_rows"]
         conn.execute("INSERT OR REPLACE INTO memory_jobs VALUES(?,?,?,?,?,?,?,?,?)",
@@ -253,7 +270,17 @@ def _batched_period(actor, *, period, start, timezone, store, adapter, budget, a
                 event = event_on(store, conn, tenant, row)
             if not fits([event]):
                 with store._tx() as conn:
-                    conn.execute("UPDATE memory_jobs SET state='batch_pending',lease_until=0 WHERE tenant_id=? AND job_key=? AND owner=?", (tenant,key,owner))
+                    fresh = _input_on(store, conn, tenant, period, start, timezone)
+                    if fresh['fingerprint'] != data['fingerprint']:
+                        return {"status": "stale", "usage": usage}
+                    if len(event['text'].encode('utf-8')) > budget.max_input_tokens:
+                        changed = conn.execute("UPDATE memory_jobs SET state='budget_event_too_large',lease_until=0,owner='' WHERE tenant_id=? AND job_key=? AND owner=?",
+                                               (tenant, key, owner)).rowcount
+                        if not changed:
+                            return {"status": "pending", "reason": "admission_lost", "usage": usage}
+                        _put_terminal_budget_on(store, conn, tenant, key, timezone, data['fingerprint'], budget.max_input_tokens)
+                    else:
+                        conn.execute("UPDATE memory_jobs SET state='batch_pending',lease_until=0 WHERE tenant_id=? AND job_key=? AND owner=?", (tenant,key,owner))
                 return {"status": "budget_exhausted", "reason": "event_too_large", "usage": usage}
             if current and (len(current) >= _BATCH_ITEMS or not fits(current + [event])):
                 batches.append(current_rows)
@@ -658,12 +685,14 @@ def valid_projections(actor: Actor, *, store: PersonalMemoryStore) -> list[dict]
 
 def pending_periods(actor: Actor, *, store: PersonalMemoryStore, timezone: str = "UTC", limit: int = 8,
                     closed_only: bool = False, as_of: str | None = None,
-                    include_extractive: bool = False) -> list[dict]:
+                    include_extractive: bool = False, budget: ConsolidationBudget | None = None) -> list[dict]:
     if type(limit) is not int or not 1 <= limit <= 500:
         raise ValidationError("limit: 1..500 required")
     tz = zone(timezone)
     if type(closed_only) is not bool or type(include_extractive) is not bool or (as_of is not None and not closed_only):
         raise ValidationError("period selection: invalid closed or extractive mode")
+    if budget is not None and not isinstance(budget, ConsolidationBudget):
+        raise ValidationError("period selection: invalid budget")
     cutoff = stamp(as_of if as_of is not None else utcnow_iso()) if closed_only else None
     with store._tx() as conn:
         tenant = store._ensure_principal_on(conn, actor)
@@ -684,6 +713,18 @@ def pending_periods(actor: Actor, *, store: PersonalMemoryStore, timezone: str =
                 data = _input_on(store, conn, tenant, period, start, timezone, cache)
                 existing = _projection_on(store, conn, tenant, data)
                 if existing is None or (include_extractive and _can_review_extractive(existing)):
+                    if budget is not None:
+                        key = hashlib.sha256(encode([period, start, timezone])).hexdigest()
+                        job = conn.execute("SELECT state,fingerprint FROM memory_jobs WHERE tenant_id=? AND job_key=?", (tenant, key)).fetchone()
+                        if (job and job['state'] == 'budget_event_too_large'
+                                and job['fingerprint'] == data['fingerprint']):
+                            row = conn.execute("SELECT * FROM memory_projections WHERE tenant_id=? AND period=? AND start=? AND timezone=?", (tenant, _BUDGET_PERIOD, key, timezone)).fetchone()
+                            if row and row['fingerprint'] == data['fingerprint']:
+                                terminal = read_projection(store, conn, tenant, row)
+                                if (isinstance(terminal, dict) and terminal.get('reason') == 'event_too_large'
+                                        and type(terminal.get('terminal_input_limit')) is int
+                                        and budget.max_input_tokens <= terminal['terminal_input_limit']):
+                                    continue
                     out.append({"period": period, "start": start})
                     if len(out) == limit:
                         return out

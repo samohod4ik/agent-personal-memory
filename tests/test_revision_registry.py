@@ -120,6 +120,23 @@ class RevisionRegistryTests(unittest.TestCase):
         with self.assertRaises(RegistryError):
             apm.PersonalMemoryStore(self.data, registry_dir=self.registry)
 
+    def test_restore_without_terminal_metadata_does_not_hide_the_day(self):
+        self.record('oversized', 'x' * 50000)
+        candidate = self.root / 'before-terminal'
+        shutil.copytree(self.data, candidate)
+        budget = apm.ConsolidationBudget(max_input_tokens=8000)
+        result = apm.consolidate_period(self.actor, period='day', start='2026-10-01',
+                                        store=self.store, budget=budget,
+                                        adapter=lambda _: self.fail('unexpected provider call'))
+        self.assertEqual(result['reason'], 'event_too_large')
+        self.assertNotIn({'period': 'day', 'start': '2026-10-01'},
+                         apm.pending_periods(self.actor, store=self.store, budget=budget))
+        shutil.rmtree(self.data)
+        restore_snapshot(candidate, self.registry, self.data)
+        restored = apm.PersonalMemoryStore(self.data, registry_dir=self.registry)
+        self.assertIn({'period': 'day', 'start': '2026-10-01'},
+                      apm.pending_periods(self.actor, store=restored, budget=budget))
+
     def test_registry_contains_no_source_text(self):
         self.record('old', 'A synthetic secretless distinctive original.')
         self.assertNotIn(b'A synthetic secretless distinctive original.', (self.registry / 'ledger.jsonl').read_bytes())
