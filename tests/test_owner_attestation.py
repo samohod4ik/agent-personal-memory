@@ -31,6 +31,26 @@ class OwnerAttestationTests(TestCase):
                     {**self.proof,'preference_revoke':{'axis':'unknown'}}):
             self.assertFalse(attach_owner_attestation(self.actor,self.item['source_id'],self.item['version'],bad,store=self.store))
         self.assertFalse(attach_owner_attestation(apm.Actor('bb','other'),self.item['source_id'],self.item['version'],self.proof,store=self.store))
+    def test_edited_receipt_keeps_journal_identity_and_retention_age(self):
+        original = {'sequence': 5, 'created_at_ms': self.proof['created_at_ms']}
+        for step, text in enumerate(['first edit', 'second edit'], start=1):
+            item = apm.record_turn(self.actor, event_id='bb-thr_test-thr_test:user-seed:5',
+                text=text, occurred_at=self.occurred, session_id='thr_test', store=self.store,
+                policy=apm.CapturePolicy(True), preserve_original_occurred_at=True)
+            self.assertEqual((item['source_id'], item['version']), (self.item['source_id'], step + 1))
+            proof = {**self.proof, 'sequence': 5 + step, 'source_event_id': f'edited-{step}',
+                     'ingress_order': step + 1, 'created_at_ms': original['created_at_ms'] + 1000 * step,
+                     'text_sha256': hashlib.sha256(text.encode()).hexdigest(), 'edit_origin': original}
+            for invalid in ({**original, 'sequence': 1}, {**original, 'created_at_ms': original['created_at_ms'] - 1000},
+                            {**original, 'sequence': True}):
+                self.assertFalse(attach_owner_attestation(self.actor, item['source_id'], item['version'],
+                                                          {**proof, 'edit_origin': invalid}, store=self.store))
+            self.assertTrue(attach_owner_attestation(self.actor, item['source_id'], item['version'], proof, store=self.store))
+            self.assertEqual(get_owner_attestation(self.actor, item['source_id'], item['version'], store=self.store), proof)
+        unchanged = {**proof, 'source_event_id':'unchanged-edit', 'sequence':8, 'ingress_order':4}
+        self.assertTrue(attach_owner_attestation(self.actor,item['source_id'],item['version'],unchanged,store=self.store))
+        self.assertFalse(attach_owner_attestation(self.actor,item['source_id'],item['version'],proof,store=self.store))
+        self.assertEqual(get_owner_attestation(self.actor,item['source_id'],item['version'],store=self.store),unchanged)
     def test_host_bound_revocation_target_is_stored_with_source_version(self):
         proof={**self.proof,'preference_revoke':{'axis':'reply_length'}}
         self.assertTrue(attach_owner_attestation(self.actor,self.item['source_id'],self.item['version'],proof,store=self.store))

@@ -11,22 +11,40 @@ from .store import PersonalMemoryStore, utcnow_iso
 from .types import Actor
 
 
+def journal_coordinates(proof: dict) -> tuple[int, int]:
+    """Return the original message coordinates witnessed by the current receipt."""
+    sequence, created = proof['sequence'], proof['created_at_ms']
+    if type(sequence) is not int or sequence < 1 or type(created) is not int or created < 0:
+        raise ValueError('invalid message coordinates')
+    if 'edit_origin' not in proof:
+        return sequence, created
+    origin = proof['edit_origin']
+    if not isinstance(origin, dict) or set(origin) != {'sequence', 'created_at_ms'}:
+        raise ValueError('invalid edit origin')
+    first, stamp_ms = origin['sequence'], origin['created_at_ms']
+    if type(first) is not int or not 0 < first < sequence or type(stamp_ms) is not int or not 0 <= stamp_ms <= created:
+        raise ValueError('invalid edit coordinates')
+    return first, stamp_ms
+
+
 def _valid_proof(proof, text, metadata, occurred_at, event_hash, tenant, store):
-    if not isinstance(proof, dict) or set(proof) - {'server_id','source_event_id','sequence','text_sha256','created_at_ms','ingress_order','task','preference_revoke','automatic_context'}:
+    if not isinstance(proof, dict) or set(proof) - {'server_id','source_event_id','sequence','text_sha256','created_at_ms','ingress_order','task','preference_revoke','automatic_context','edit_origin'}:
+        return False
+    try:
+        sequence, original_ms = journal_coordinates(proof)
+    except (KeyError, ValueError):
         return False
     if (not all(isinstance(proof.get(k), str) and 0 < len(proof[k]) <= 256 for k in ('server_id','source_event_id'))
-            or type(proof.get('sequence')) is not int or proof['sequence'] < 1
             or type(proof.get('ingress_order')) is not int or proof['ingress_order'] < 1
-            or type(proof.get('created_at_ms')) is not int or proof['created_at_ms'] < 0
             or proof.get('text_sha256') != hashlib.sha256(text).hexdigest()
-            or proof['created_at_ms']//1000 != int(stamp(occurred_at).timestamp())
+            or original_ms//1000 != int(stamp(occurred_at).timestamp())
             or metadata.get('role') != 'user' or metadata.get('origin') != 'direct'
             or json.loads(metadata.get('attachments', '[]')) != []):
         return False
     thread = metadata.get('session_id', '')
     if not isinstance(thread, str) or not thread.startswith('thr_'):
         return False
-    raw = f"bb-{thread}-{thread}:user-seed:{proof['sequence']}"
+    raw = f"bb-{thread}-{thread}:user-seed:{sequence}"
     event_id = raw if len(raw) <= 200 else 'bb-' + hashlib.sha256(raw.encode()).hexdigest()[:48]
     if keyed_lookup_hash(derive_lookup_key(store._kek), tenant, 'journal', event_id) != event_hash:
         return False
@@ -85,7 +103,22 @@ def attach_owner_attestation(actor: Actor, source_id: str, version: int, proof: 
         previous = conn.execute('SELECT payload_enc FROM memory_owner_attestations WHERE tenant_id=? AND source_id=? AND version=?', (tenant,source_id,version)).fetchone()
         if previous:
             wrapped = store._get_record_dek(conn,tenant_id=tenant,entity_kind='owner_attestation',entity_id=source_id,version=version)
-            return wrapped is not None and json.loads(decrypt_record(store._kek,wrapped,previous['payload_enc'],tenant_id=tenant,entity_kind='owner_attestation',entity_id=source_id,version=version)) == proof
+            if wrapped is None:
+                return False
+            old = json.loads(decrypt_record(store._kek,wrapped,previous['payload_enc'],tenant_id=tenant,entity_kind='owner_attestation',entity_id=source_id,version=version))
+            if old == proof:
+                return True
+            # A Desktop edit can create a new receipt even when its text is identical.
+            if ('edit_origin' not in proof or old['server_id'] != proof['server_id']
+                    or journal_coordinates(old) != journal_coordinates(proof)
+                    or old['sequence'] >= proof['sequence'] or old['ingress_order'] >= proof['ingress_order']):
+                return False
+            wrapped, blob = encrypt_record(store._kek,encode(proof),tenant_id=tenant,entity_kind='owner_attestation',entity_id=source_id,version=version)
+            conn.execute("""UPDATE memory_keys SET wrapped_dek=? WHERE tenant_id=? AND entity_kind='owner_attestation'
+                AND entity_id=? AND version=? AND destroyed_at IS NULL""",(wrapped,tenant,source_id,version))
+            conn.execute('UPDATE memory_owner_attestations SET payload_enc=? WHERE tenant_id=? AND source_id=? AND version=?',
+                         (blob,tenant,source_id,version))
+            return True
         wrapped, blob = encrypt_record(store._kek,encode(proof),tenant_id=tenant,entity_kind='owner_attestation',entity_id=source_id,version=version)
         store._put_record_dek(conn,tenant_id=tenant,entity_kind='owner_attestation',entity_id=source_id,version=version,wrapped_dek=wrapped,now=utcnow_iso())
         conn.execute('INSERT INTO memory_owner_attestations VALUES (?,?,?,?)',(tenant,source_id,version,blob))
