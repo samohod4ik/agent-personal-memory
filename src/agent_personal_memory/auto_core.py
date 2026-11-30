@@ -54,6 +54,9 @@ def latest_reply_length_on(store, conn, tenant: str) -> tuple[str, str | None] |
 
 def promote_reply_length_on(store, conn, tenant: str, candidates: list, proof: list) -> bool:
     """Apply at most one promotion, consuming only a freshly created candidate."""
+    principal = conn.execute("SELECT platform FROM memory_principals WHERE id=?", (tenant,)).fetchone()
+    if principal and principal['platform'] == 'bb':
+        return False
     matches = [
         (candidate, event, value)
         for candidate, (event, quote) in zip(candidates, proof, strict=True)

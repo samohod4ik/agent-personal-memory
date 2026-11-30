@@ -177,6 +177,10 @@ def assemble_context(
     session = validate_assembly_session_items(session_items)
     rank_query = validate_optional_rank_query_text(query_text)
     state_filter = validate_query_states(states)
+    if state_filter is None and actor.platform == "bb":
+        # Candidate review is an explicit owner workflow; ordinary assembled
+        # context contains only confirmed claims.
+        state_filter = ["confirmed"]
     core = {"text": "", "items": [], "chars_used": 0}
     core_tokens = 0
     if include_core:

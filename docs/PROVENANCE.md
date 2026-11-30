@@ -541,6 +541,19 @@ Post-merge-queue review round (`lanes/pm-oss-core`, reviewer sonnet5):
   modules; the only env var read is `PERSONAL_MEMORY_DATA_DIR`.
 
 | `src/agent_personal_memory/journal.py` | — | — | added | Original layered-memory implementation, tests or documentation for #6 |
+| `src/agent_personal_memory/diff_exact.py` | — | — | added | Original suffix automaton implementation preserving Python difflib match semantics; no external code copied |
+| `src/agent_personal_memory/resources.py` | — | — | added | Original process memory availability checks for Windows and Linux |
+| `src/agent_personal_memory/exclusion_rehearsal.py` | — | — | added | Original exact-version history-only exclusion for isolated maintenance rehearsal |
+| `src/agent_personal_memory/revision_registry.py` | — | — | added | Original external revision ledger and offline recovery; no external code copied |
+| `src/agent_personal_memory/preference_policy.py` | — | — | added | Pure verified-evidence preference decision policy |
+| `src/agent_personal_memory/claim_authorization.py` | — | — | added | Exact event-bound candidate confirmation command |
+| `src/agent_personal_memory/owner_attestation.py` | — | — | added | Encrypted version-bound host receipt cache; live revalidation required |
+| `src/agent_personal_memory/preference_watermarks.py` | — | — | added | Encrypted axis reset boundaries guarded by independent registry |
+| `src/agent_personal_memory/preference_decisions.py` | — | — | added | Transactional encrypted preference history and boundary updates |
+| `src/agent_personal_memory/semantic_jobs.py` | — | — | added | Durable exact-pair admission and outcome cache |
+| `src/agent_personal_memory/preference_frontiers.py` | — | — | added | Encrypted consent-scoped contiguous receipt frontier |
+| `tests/test_m1_diff_parity.py` | — | — | added | Original exhaustive and seeded synthetic parity checks against Python difflib |
+
 | `src/agent_personal_memory/layered.py` | — | — | added | Original layered-memory implementation, tests or documentation for #6 |
 | `src/agent_personal_memory/layered_store.py` | — | — | added | Original layered-memory implementation, tests or documentation for #6 |
 | `src/agent_personal_memory/consolidation.py` | — | — | added | Original layered-memory implementation, tests or documentation for #6 |
@@ -551,11 +564,27 @@ Post-merge-queue review round (`lanes/pm-oss-core`, reviewer sonnet5):
 | `src/agent_personal_memory/auto_core.py` | — | — | added | Original deterministic policy for the BB reply-length pilot |
 | `tests/test_auto_core.py` | — | — | added | Original promotion, cache, evidence and conflict regressions from the BB reply-length pilot |
 | `tests/test_erasure_impact.py` | — | — | added | Original erasure scope and confirmation regressions from the BB pilot |
+| `tests/test_revision_registry.py` | — | — | added | Original external ledger, truncation and recovery regressions |
+| `tests/test_exclusion_rehearsal.py` | — | — | added | History-only exclusion and conflict regressions |
+| `tests/test_preference_policy.py` | — | — | added | Independent-task and scope decision regressions |
+| `tests/test_owner_attestation.py` | — | — | added | Version-bound receipt, privacy and erasure regressions |
+| `tests/test_legacy_auto_projection.py` | — | — | added | Legacy automatic promotion visibility, history and trusted reauthorization regressions |
+| `tests/test_preference_watermarks.py` | — | — | added | Boundary monotonicity, isolation, erasure and restore regressions |
+| `tests/test_preference_decisions.py` | — | — | added | Atomic verified decision, reset and history regressions |
+| `tests/test_semantic_jobs.py` | — | — | added | Admission, forget, and restore regressions |
+| `tests/test_preference_frontiers.py` | — | — | added | Consent epoch, frontier concurrency and restore regressions |
 | `tests/test_journal_reconciliation.py` | — | — | added | Original replay and capture lineage regressions from the BB pilot |
 | `bench/layered_bench.py` | — | — | added | Original layered-memory implementation, tests or documentation for #6 |
 | `bench/test_layered_bench.py` | — | — | added | Original layered-memory implementation, tests or documentation for #6 |
 | `docs/layered-memory.md` | — | — | added | Original layered-memory implementation, tests or documentation for #6 |
 | `docs/layered-memory-plan.md` | — | — | added | Original layered-memory implementation, tests or documentation for #6 |
+
+The exact matcher subclasses the Python standard library's `difflib`
+`SequenceMatcher`; it does not vendor that module. Reference: CPython
+contributors, [Python 3.12.3 `Lib/difflib.py`](https://github.com/python/cpython/blob/f6650f9ad73359051f3e558c2431a109bc016664/Lib/difflib.py)
+at `f6650f9ad73359051f3e558c2431a109bc016664`, under the
+[PSF License Agreement](https://github.com/python/cpython/blob/f6650f9ad73359051f3e558c2431a109bc016664/LICENSE).
+The suffix automaton implementation here is original; no external code was copied.
 
 ## Retained compatibility strings
 

@@ -360,10 +360,20 @@ def bind_targets(
     targets: list[BoundTarget] = []
     items: list[dict[str, object]] = []
     for claim_id in claim_ids:
-        row = get_authorized_claim(actor, claim_id, include_content=True, store=store)
+        row = get_authorized_claim(actor, claim_id, include_content=True, store=store, _legacy_review=True)
         if require_state is not None and str(row.get("state")) != require_state:
             raise ValidationError("claim: not a candidate")
         content = row.get("content")
+        if row.get('original_unavailable'):
+            # Bind the precise version without exposing unavailable text in the preview.
+            with store._tx() as conn:
+                tenant = store._ensure_principal_on(conn, actor)
+                newest = store._newest_claim_version(conn, tenant, claim_id)
+                if (newest is None or newest['version'] != row['version']
+                    or not store._legacy_unproven_auto_on(conn,tenant,claim_id,newest['version'])
+                    or store._legacy_original_available_on(conn,tenant,claim_id,newest['version'])):
+                    raise ValidationError('claim: changed')
+                content, _ = store._decrypt_claim_fields(conn,tenant_id=tenant,claim_id=claim_id,version_row=newest)
         if isinstance(content, str):
             payload = content.encode("utf-8")
         elif isinstance(content, (bytes, bytearray)):
@@ -556,6 +566,11 @@ def _canonical_preview_text(record: DeleteRequest, nonce: str) -> str:
             lines.append(f"Также будут удалены все созданные ответы и результаты инструментов: {record.impact.generated_count}; связанных записей происхождения: {record.impact.lineage_count}. Связанные производные записи также могут быть удалены.")
         else:
             lines.append(f"This also removes all {record.impact.generated_count} generated assistant responses and tool results; {record.impact.lineage_count} lineage links exist. Related derived records may also be removed.")
+        if record.impact.confirmation_sources:
+            if lang == 'ru':
+                lines.append(f"Будут затронуты команды подтверждения: {record.impact.confirmation_sources}; из них изменены: {record.impact.confirmation_changed}. При неоднозначной правке изменённый текст может быть скрыт или удалён по действующей политике диапазонов. Непроверяемых команд: {record.impact.confirmation_unavailable}; пока они есть, удаление не выполнится.")
+            else:
+                lines.append(f"Confirmation commands affected: {record.impact.confirmation_sources}; edited: {record.impact.confirmation_changed}. Ambiguous edits may hide or remove changed text under the existing span policy. Unverifiable commands: {record.impact.confirmation_unavailable}; deletion is blocked while any remain.")
     confirm = f"/{MEMORY_CONFIRM_COMMAND.replace('-', '_')} {nonce}"
     cancel = f"/{MEMORY_CANCEL_COMMAND.replace('-', '_')} {record.request_id}"
     if lang == "ru":

@@ -140,7 +140,7 @@ def _persist_insight(
         judge=judge if judge is not None else DEFAULT_JUDGE,
         store=store,
     )
-    if mode == MEMORY_MODE_AUTO_INSIGHT and not reconciliations:
+    if actor.platform != "bb" and mode == MEMORY_MODE_AUTO_INSIGHT and not reconciliations:
         created = store.confirm_claim(
             actor,
             str(created["claim_id"]),

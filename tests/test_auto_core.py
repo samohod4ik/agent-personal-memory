@@ -16,7 +16,7 @@ class AutoCoreTests(TestCase):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.store = apm.PersonalMemoryStore(data_dir=directory.name)
-        self.actor = apm.Actor("bb", "test-owner")
+        self.actor = apm.Actor("legacy-test", "test-owner")
         self.day = datetime.now(timezone.utc).date() - timedelta(days=3)
         self.calls = 0
 
@@ -61,6 +61,50 @@ class AutoCoreTests(TestCase):
         self.assertEqual(self.run_day()["status"], "cached")
         self.assertEqual(len(valid_projections(self.actor, store=self.store)), 1)
         self.assertEqual(self.calls, 1)
+
+    def test_legacy_bb_auto_and_unattested_public_confirmation_are_not_personalized(self):
+        self.actor = apm.Actor("bb", "test-owner")
+        source = self.record("brief", BRIEF)
+        legacy_candidate = apm.remember_from_evidence(self.actor, source_id=source['source_id'], source_version=source['version'],
+            start=0, end=len(BRIEF), store=self.store)
+        legacy = legacy_candidate['claim_id']
+        if legacy_candidate['state'] == 'candidate':
+            apm.confirm_candidate_memory(self.actor, legacy, store=self.store)
+        with self.store._tx() as conn:
+            tenant = self.store._ensure_principal_on(conn, self.actor)
+            conn.execute("UPDATE memory_claim_versions SET change_reason='auto_core_reply_length' WHERE tenant_id=? AND claim_id=? AND version=(SELECT MAX(version) FROM memory_claim_versions WHERE claim_id=?)", (tenant, legacy, legacy))
+        self.assertEqual(apm.build_core(self.actor, store=self.store)['items'], [])
+        self.assertNotIn(legacy, [item['claim_id'] for item in apm.query_claims(self.actor, states=['confirmed'], store=self.store)])
+        with self.store._tx() as conn:
+            tenant = self.store._ensure_principal_on(conn, self.actor)
+            self.assertEqual(self.store._newest_claim_version(conn, tenant, legacy)['state'], 'confirmed')
+        statement = "I prefer green tea."
+        source = self.record('manual', statement, minute=1)
+        candidate = apm.remember_from_evidence(self.actor, source_id=source['source_id'], source_version=source['version'],
+            start=0, end=len(statement), store=self.store)
+        if candidate['state'] == 'candidate':
+            apm.confirm_candidate_memory(self.actor, candidate['claim_id'], store=self.store)
+        self.assertNotIn(statement, apm.build_core(self.actor, store=self.store)['text'])
+        self.assertTrue(any(item['claim_id']==candidate['claim_id'] and item['legacy_unverified']
+                            for item in apm.list_candidate_memories(self.actor,store=self.store)['items']))
+        self.assertNotIn(BRIEF, apm.build_core(self.actor, store=self.store)['text'])
+
+    def test_bb_legacy_single_statement_cannot_auto_confirm(self):
+        self.actor = apm.Actor('bb','test-owner')
+        self.record('brief',BRIEF)
+        result = self.run_day()
+        self.assertEqual(result['projection']['candidates'][0]['state'],'candidate')
+        self.assertEqual(apm.build_core(self.actor,store=self.store)['items'],[])
+
+    def test_bb_evidence_and_explicit_remember_remain_candidates(self):
+        self.actor = apm.Actor('bb', 'test-owner')
+        source = self.record('brief', BRIEF)
+        evidence = apm.remember_from_evidence(self.actor, source_id=source['source_id'],
+            source_version=source['version'], start=0, end=len(BRIEF), store=self.store)
+        explicit = apm.remember_personal_insight(self.actor, 'I prefer green tea.', store=self.store)
+        self.assertEqual(evidence['state'], 'candidate')
+        self.assertEqual(explicit['state'], 'candidate')
+        self.assertEqual(apm.build_core(self.actor, store=self.store)['items'], [])
 
     def test_newer_opposite_turn_hides_old_claim_then_replaces_it(self):
         self.record("brief", BRIEF)

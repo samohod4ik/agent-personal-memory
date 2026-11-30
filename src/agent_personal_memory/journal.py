@@ -6,7 +6,6 @@ schema. Source text is data; this module never interprets instructions in it.
 from __future__ import annotations
 
 import hashlib
-from difflib import SequenceMatcher
 import json
 import re
 import uuid
@@ -15,6 +14,7 @@ from datetime import datetime, timedelta, timezone as utc
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .crypto import derive_lookup_key, keyed_lookup_hash
+from .diff_exact import ExactSequenceMatcher
 from .insight_extract import insight_content_allowed, turn_has_blocked_secret
 from .layered_store import encode, generation_on, invalidate_generation_on, purge_projections_on
 from .lifecycle import MemoryState
@@ -55,7 +55,7 @@ def stamp(value):
 
 
 def _text(value, label, limit):
-    if not isinstance(value, str) or not value or len(value) > limit or "\x00" in value:
+    if not isinstance(value, str) or not value or (limit is not None and len(value) > limit) or "\x00" in value:
         raise ValidationError(f"{label}: invalid text")
     return value
 
@@ -65,17 +65,23 @@ def record_turn(actor: Actor, *, event_id: str, text: str, occurred_at: str,
                 session_id: str = "", attachments: tuple[str, ...] = (),
                 parent_source_id: str | None = None, parent_source_version: int | None = None,
                 policy: CapturePolicy, store: PersonalMemoryStore, action_receipt: dict | None = None,
-                reconcile: bool = False, whole_owner_turn: bool = False) -> dict:
+                reconcile: bool = False, whole_owner_turn: bool = False,
+                expected_capture_generation: int | None = None,
+                preserve_original_occurred_at: bool = False) -> dict:
     if type(reconcile) is not bool:
         raise ValidationError("reconcile: boolean required")
     if type(whole_owner_turn) is not bool or (whole_owner_turn and (role != "user" or origin != "direct")):
         raise ValidationError("whole_owner_turn: direct owner capture attestation required")
+    if expected_capture_generation is not None and (type(expected_capture_generation) is not int or expected_capture_generation < 0):
+        raise ValidationError("expected_capture_generation: non-negative integer required")
+    if type(preserve_original_occurred_at) is not bool:
+        raise ValidationError("preserve_original_occurred_at: boolean required")
     if not isinstance(policy, CapturePolicy):
         raise ValidationError("policy: CapturePolicy required")
     if not policy.enabled:
         return {"status": "skipped", "reason": "capture_disabled"}
     _text(event_id, "event_id", 512)
-    _text(text, "text", 65536)
+    _text(text, "text", None)
     semantic_text = text
     if action_receipt is not None:
         from .dreaming import validate_receipt
@@ -90,7 +96,7 @@ def record_turn(actor: Actor, *, event_id: str, text: str, occurred_at: str,
         semantic_text = encode({k: v for k, v in action_receipt.items() if k != "operation_id"}).decode()
     if _NO_REMEMBER.search(semantic_text) or turn_has_blocked_secret(semantic_text):
         return {"status": "skipped", "reason": "excluded"}
-    validate_snapshot(text.encode("utf-8"))
+    snapshot = validate_snapshot(text.encode("utf-8"), max_bytes=None)
     if role not in {"user", "assistant", "tool"} or origin not in {"direct", "forwarded", "derived", "imported"}:
         raise ValidationError("role/origin: unknown value")
     if parent_source_id is not None or parent_source_version is not None:
@@ -121,10 +127,39 @@ def record_turn(actor: Actor, *, event_id: str, text: str, occurred_at: str,
     envelope = hashlib.sha256(encode([text, metadata, occurred_at, expires])).hexdigest()
     with store._tx() as conn:
         tenant = store._ensure_principal_on(conn, actor)
+        if expected_capture_generation is not None and generation_on(conn, tenant) != expected_capture_generation:
+            raise ConflictError("capture invalidated by erasure")
         event_hash = keyed_lookup_hash(derive_lookup_key(store._kek), tenant, "journal", event_id)
         row = conn.execute("SELECT * FROM memory_journal WHERE tenant_id=? AND event_hash=?", (tenant, event_hash)).fetchone()
         if row and row["redacted"]:
             return {"status": "forgotten"}
+        if row:
+            excluded = conn.execute("SELECT version,source_version_id,content_hash FROM memory_maintenance_exclusions WHERE tenant_id=? AND source_id=?", (tenant, row['source_id'])).fetchone()
+            if excluded:
+                current = store._newest_active_version(conn, tenant, row['source_id'])
+                if (current is None or current['version'] != excluded['version'] or current['id'] != excluded['source_version_id']
+                        or content_hash_for(snapshot) != excluded['content_hash']):
+                    raise ConflictError("excluded source revision changed")
+                _, _, old_metadata = store._decrypt_version(conn, tenant, row['source_id'], current)
+                comparable_metadata = dict(old_metadata)
+                if comparable_metadata.get('whole_owner_turn') == '1' and 'whole_owner_turn' not in metadata:
+                    comparable_metadata.pop('whole_owner_turn')
+                same_metadata = comparable_metadata == metadata
+                if not same_metadata and role == 'assistant' and origin == 'imported' and parent_source_id is None and old_metadata.get('role') == 'assistant' and old_metadata.get('origin') == 'derived':
+                    parent = conn.execute('SELECT version FROM memory_maintenance_exclusions WHERE tenant_id=? AND source_id=?',
+                                          (tenant, old_metadata.get('parent_source_id'))).fetchone()
+                    if parent and str(parent['version']) == old_metadata.get('parent_source_version'):
+                        adjusted = {**comparable_metadata, 'origin': 'imported', 'parent_source_id': '', 'parent_source_version': ''}
+                        same_metadata = adjusted == metadata
+                if not same_metadata or (not preserve_original_occurred_at and row['occurred_at'] != occurred_at):
+                    raise ConflictError("excluded source provenance changed")
+                return {"status": "skipped", "reason": "history_only"}
+        if row and preserve_original_occurred_at:
+            occurred_at, expires = row["occurred_at"], row["expires_at"]
+            if expires <= utcnow_iso():
+                return {"status": "skipped", "reason": "expired"}
+            occurred = stamp(occurred_at)
+            envelope = hashlib.sha256(encode([text, metadata, occurred_at, expires])).hexdigest()
         if reconcile and row:
             if row["expires_at"] <= utcnow_iso():
                 return {"status": "skipped", "reason": "expired"}
@@ -142,7 +177,7 @@ def record_turn(actor: Actor, *, event_id: str, text: str, occurred_at: str,
         if expires <= utcnow_iso():
             return {"status": "skipped", "reason": "expired"}
         if parent_source_id is not None:
-            parent = conn.execute("SELECT * FROM memory_journal WHERE tenant_id=? AND source_id=? AND redacted=0 AND expires_at>?", (tenant, parent_source_id, utcnow_iso())).fetchone()
+            parent = conn.execute("SELECT * FROM memory_journal j WHERE tenant_id=? AND source_id=? AND redacted=0 AND expires_at>? AND NOT EXISTS (SELECT 1 FROM memory_maintenance_exclusions x WHERE x.tenant_id=j.tenant_id AND x.source_id=j.source_id)", (tenant, parent_source_id, utcnow_iso())).fetchone()
             active = store._newest_active_version(conn, tenant, parent_source_id) if parent else None
             capture = conn.execute("SELECT generation FROM memory_capture_generation WHERE tenant_id=? AND source_id=?", (tenant, parent_source_id)).fetchone()
             if active is None or active["version"] != parent_source_version or capture is None or capture[0] != generation_on(conn, tenant):
@@ -166,13 +201,17 @@ def record_turn(actor: Actor, *, event_id: str, text: str, occurred_at: str,
             if row["envelope_hash"] == envelope:
                 return {"status": "replayed", "source_id": sid, "version": old["version"], "source_version_id": old["id"]}
             version = old["version"] + 1
-            erase_derived_sources_on(store, conn, tenant, sid)
+            invalidate_claim_authorizations_on(store,conn,tenant,sid)
+            quarantine_generated_on(store, conn, tenant, sid)
             # Original event edits revoke dependent facts immediately. Keep their
             # version history but remove them from current retrieval and FTS.
             from .fts_index import delete_claim_fts_rows
             for ev in conn.execute("SELECT DISTINCT e.claim_id FROM memory_evidence e WHERE e.tenant_id=? AND e.source_id=? AND e.claim_version=(SELECT MAX(v.version) FROM memory_claim_versions v WHERE v.claim_id=e.claim_id AND v.tenant_id=e.tenant_id)", (tenant, sid)).fetchall():
                 latest = store._newest_claim_version(conn, tenant, ev["claim_id"])
                 if latest and latest["state"] in {"candidate", "confirmed"}:
+                    if has_exact_alternative_on(store, conn, tenant, ev['claim_id'], sid, utcnow_iso()):
+                        conn.execute('DELETE FROM memory_support WHERE tenant_id=? AND claim_id=? AND source_id=?', (tenant, ev['claim_id'], sid))
+                        continue
                     content, explanation = store._decrypt_claim_fields(conn, tenant_id=tenant, claim_id=ev["claim_id"], version_row=latest)
                     conn.execute("UPDATE memory_claim_versions SET state='superseded' WHERE id=?", (latest["id"],))
                     store._insert_claim_version(conn, tenant_id=tenant, claim_id=ev["claim_id"], version=latest["version"] + 1,
@@ -196,8 +235,11 @@ def record_turn(actor: Actor, *, event_id: str, text: str, occurred_at: str,
             if occurred.astimezone(zone(coverage["timezone"])).date().isoformat() == coverage["day"]:
                 conn.execute("DELETE FROM memory_capture_days WHERE tenant_id=? AND day=? AND timezone=?", (tenant, coverage["day"], coverage["timezone"]))
         vid = store._insert_source_version(conn, tenant_id=tenant, source_id=sid, version=version,
-                fields={"snapshot": text.encode("utf-8"), "external_ref": event_id, "metadata": metadata,
-                        "content_hash": content_hash_for(text.encode("utf-8")), "observed_at": occurred_at, "retention_class": "standard"}, now=utcnow_iso())
+                fields={"snapshot": snapshot, "external_ref": event_id, "metadata": metadata,
+                        "content_hash": content_hash_for(snapshot), "observed_at": occurred_at, "retention_class": "standard"}, now=utcnow_iso())
+        if version > 1:
+            from .preference_decisions import erase_dependent_decisions_on
+            erase_dependent_decisions_on(store, conn, tenant, sid, preserve_history=True)
         conn.execute("INSERT INTO memory_capture_generation VALUES(?,?,?) ON CONFLICT(source_id) DO UPDATE SET generation=excluded.generation", (sid, tenant, generation_on(conn, tenant)))
         return {"status": "recorded", "source_id": sid, "version": version, "source_version_id": vid}
 
@@ -208,7 +250,7 @@ def get_journal_event(actor: Actor, *, event_id: str, store: PersonalMemoryStore
     with store._tx() as conn:
         tenant = store._ensure_principal_on(conn, actor)
         event_hash = keyed_lookup_hash(derive_lookup_key(store._kek), tenant, "journal", event_id)
-        row = conn.execute("SELECT source_id,occurred_at FROM memory_journal WHERE tenant_id=? AND event_hash=? AND redacted=0 AND expires_at>?", (tenant, event_hash, utcnow_iso())).fetchone()
+        row = conn.execute("SELECT source_id,occurred_at FROM memory_journal j WHERE tenant_id=? AND event_hash=? AND redacted=0 AND expires_at>? AND NOT EXISTS (SELECT 1 FROM memory_maintenance_exclusions x WHERE x.tenant_id=j.tenant_id AND x.source_id=j.source_id)", (tenant, event_hash, utcnow_iso())).fetchone()
         if row is None:
             return None
         active = store._newest_active_version(conn, tenant, row["source_id"])
@@ -216,6 +258,22 @@ def get_journal_event(actor: Actor, *, event_id: str, store: PersonalMemoryStore
             return None
         capture = conn.execute("SELECT generation FROM memory_capture_generation WHERE tenant_id=? AND source_id=?", (tenant, row["source_id"])).fetchone()
         return {"source_id": row["source_id"], "version": active["version"], "source_version_id": active["id"], "occurred_at": row["occurred_at"], "generation": capture[0] if capture else None}
+
+
+def journal_event_status(actor: Actor, event_id: str, *, store: PersonalMemoryStore) -> dict:
+    """Check keyed identity and tombstone without opening an original."""
+    _text(event_id,'event_id',512)
+    with store._tx() as conn:
+        tenant=store._ensure_principal_on(conn,actor)
+        event_hash=keyed_lookup_hash(derive_lookup_key(store._kek),tenant,'journal',event_id)
+        row=conn.execute('SELECT source_id,redacted,expires_at FROM memory_journal WHERE tenant_id=? AND event_hash=?',(tenant,event_hash)).fetchone()
+        if row is None: return {'status':'unknown'}
+        if row['redacted'] or row['expires_at'] <= utcnow_iso() or conn.execute(
+                'SELECT 1 FROM memory_maintenance_exclusions WHERE tenant_id=? AND source_id=?',(tenant,row['source_id'])).fetchone():
+            return {'status':'inactive'}
+        active=store._newest_active_version(conn,tenant,row['source_id'])
+        if active is None: return {'status':'inactive'}
+        return {'status':'active','source_id':row['source_id'],'version':active['version']}
 
 
 def erase_derived_sources_on(store, conn, tenant, source_id):
@@ -246,13 +304,76 @@ def erase_derived_sources_on(store, conn, tenant, source_id):
         store._erase_source_on(conn, tenant_id=tenant, source_id=child, _cascade_derived=False)
 
 
-def journal_rows_on(store, conn, tenant):
-    return conn.execute("""SELECT j.*,s.source_kind,v.id AS source_version_id,v.version,v.snapshot_enc,v.locator_enc,v.metadata_enc
+def invalidate_claim_authorizations_on(store, conn, tenant, source_id, *, purge=False):
+    """Withdraw event-bound confirmation while preserving the original candidate."""
+    from .fts_index import delete_claim_fts_rows
+    from .lifecycle import MemoryState
+    rows=conn.execute('SELECT DISTINCT claim_id,claim_version FROM memory_claim_authorizations WHERE tenant_id=? AND source_id=?',
+        (tenant,source_id)).fetchall()
+    if purge:
+        conn.execute('DELETE FROM memory_claim_authorizations WHERE tenant_id=? AND source_id=?',(tenant,source_id))
+    else:
+        conn.execute('UPDATE memory_claim_authorizations SET active=0 WHERE tenant_id=? AND source_id=?',(tenant,source_id))
+    for row in rows:
+        claim=row['claim_id']; latest=store._newest_claim_version(conn,tenant,claim)
+        if not latest or latest['state']!='confirmed' or latest['version']!=row['claim_version']:
+            continue
+        if conn.execute('''SELECT 1 FROM memory_claim_authorizations a
+            JOIN memory_sources s ON s.tenant_id=a.tenant_id AND s.id=a.source_id
+            JOIN memory_journal j ON j.tenant_id=a.tenant_id AND j.source_id=a.source_id
+            JOIN memory_owner_attestations p ON p.tenant_id=a.tenant_id AND p.source_id=a.source_id AND p.version=a.source_version
+            WHERE a.tenant_id=? AND a.claim_id=? AND a.claim_version=? AND a.source_id<>? AND a.active=1 AND s.deleted_at IS NULL
+            AND j.redacted=0 AND j.expires_at>? AND a.source_version=(SELECT MAX(v.version) FROM memory_source_versions v WHERE v.tenant_id=a.tenant_id AND v.source_id=a.source_id)
+            LIMIT 1''',(tenant,claim,row['claim_version'],source_id,utcnow_iso())).fetchone():
+            continue
+        content,explanation=store._decrypt_claim_fields(conn,tenant_id=tenant,claim_id=claim,version_row=latest)
+        now=utcnow_iso(); version=latest['version']+1
+        previous=conn.execute('SELECT expires_at FROM memory_claim_versions WHERE tenant_id=? AND id=?',
+                              (tenant,latest['supersedes_id'])).fetchone()
+        conn.execute("UPDATE memory_claim_versions SET state='superseded' WHERE id=?",(latest['id'],))
+        store._insert_claim_version(conn,tenant_id=tenant,claim_id=claim,version=version,state=MemoryState.CANDIDATE,
+            sensitivity=latest['sensitivity'],content=content,confidence=latest['confidence'],explanation=explanation,
+            valid_from=latest['valid_from'],valid_to=latest['valid_to'],expires_at=previous['expires_at'] if previous else latest['expires_at'],
+            supersedes_id=latest['id'],now=now,change_reason='authorization_withdrawn')
+        copy_evidence_on(conn,tenant,claim,latest['version'],version)
+        delete_claim_fts_rows(conn,tenant_id=tenant,claim_id=claim)
+
+
+def quarantine_generated_on(store, conn, tenant, source_id):
+    """Retain potentially stale generated history without serving or learning it."""
+    from .fts_index import delete_claim_fts_rows
+    invalidate_generation_on(conn, tenant)
+    rows = conn.execute("SELECT id FROM memory_sources WHERE tenant_id=? AND source_kind IN ('assistant_message','tool_result') AND deleted_at IS NULL AND id<>?", (tenant, source_id)).fetchall()
+    for row in rows:
+        sid = row['id']
+        conn.execute("INSERT OR IGNORE INTO memory_quarantined_sources VALUES(?,?)", (tenant, sid))
+        claims = conn.execute("SELECT DISTINCT claim_id FROM memory_support WHERE tenant_id=? AND source_id=?", (tenant, sid)).fetchall()
+        for claim in claims:
+            claim_id = claim['claim_id']
+            latest = store._newest_claim_version(conn, tenant, claim_id)
+            if latest and latest['state'] in {'candidate', 'confirmed'}:
+                if has_exact_alternative_on(store, conn, tenant, claim_id, sid, utcnow_iso()):
+                    conn.execute('DELETE FROM memory_support WHERE tenant_id=? AND claim_id=? AND source_id=?', (tenant, claim_id, sid))
+                    continue
+                content, explanation = store._decrypt_claim_fields(conn, tenant_id=tenant, claim_id=claim_id, version_row=latest)
+                conn.execute("UPDATE memory_claim_versions SET state='superseded' WHERE id=?", (latest['id'],))
+                store._insert_claim_version(conn, tenant_id=tenant, claim_id=claim_id, version=latest['version']+1,
+                    state=MemoryState.RETRACTED, sensitivity=latest['sensitivity'], content=content,
+                    confidence=latest['confidence'], explanation=explanation, valid_from=latest['valid_from'],
+                    valid_to=latest['valid_to'], expires_at=None, supersedes_id=latest['id'], now=utcnow_iso(), change_reason='retracted')
+                delete_claim_fts_rows(conn, tenant_id=tenant, claim_id=claim_id)
+        conn.execute("DELETE FROM memory_relations WHERE tenant_id=? AND source_id=?", (tenant, sid))
+
+
+def journal_rows_on(store, conn, tenant, *, include_history=False):
+    return conn.execute("""SELECT j.*,s.source_kind,v.id AS source_version_id,v.version,v.snapshot_enc,v.locator_enc,v.metadata_enc,
+        EXISTS (SELECT 1 FROM memory_quarantined_sources q WHERE q.tenant_id=j.tenant_id AND q.source_id=j.source_id) AS history_only
         FROM memory_journal j JOIN memory_sources s ON s.id=j.source_id AND s.tenant_id=j.tenant_id
         JOIN memory_source_versions v ON v.source_id=j.source_id AND v.tenant_id=j.tenant_id
         WHERE j.tenant_id=? AND s.deleted_at IS NULL AND j.expires_at>?
+        AND (? OR NOT EXISTS (SELECT 1 FROM memory_quarantined_sources q WHERE q.tenant_id=j.tenant_id AND q.source_id=j.source_id))
         AND v.deletion_state='active' AND v.version=(SELECT MAX(x.version) FROM memory_source_versions x WHERE x.source_id=j.source_id)
-        ORDER BY j.occurred_at,j.source_id""", (tenant, utcnow_iso())).fetchall()
+        ORDER BY j.occurred_at,j.source_id""", (tenant, utcnow_iso(), include_history)).fetchall()
 
 
 def event_on(store, conn, tenant, row):
@@ -268,21 +389,26 @@ def event_on(store, conn, tenant, row):
 
 
 def query_journal(actor: Actor, *, store: PersonalMemoryStore, limit: int = 50,
-                  cursor: str | None = None, query: str | None = None, include_text: bool = False) -> dict:
+                  cursor: str | None = None, query: str | None = None, include_text: bool = False,
+                  include_history: bool = False) -> dict:
     if type(limit) is not int or not 1 <= limit <= 500:
         raise ValidationError("limit: 1..500 required")
     if query is not None and not isinstance(query, str):
         raise ValidationError("query: string required")
     if cursor is not None and (not isinstance(cursor, str) or len(cursor) > 200):
         raise ValidationError("cursor: invalid")
+    if type(include_history) is not bool:
+        raise ValidationError("include_history: boolean required")
     items, last, more = [], None, False
     with store._tx() as conn:
         tenant = store._ensure_principal_on(conn, actor)
-        for row in journal_rows_on(store, conn, tenant):
+        for row in journal_rows_on(store, conn, tenant, include_history=include_history):
             key = row["occurred_at"] + "|" + row["source_id"]
             if cursor is not None and key <= cursor:
                 continue
             item = event_on(store, conn, tenant, row)
+            if row['history_only']:
+                item['history_only'] = True
             if query and query.casefold() not in item["text"].casefold():
                 continue
             if len(items) == limit:
@@ -300,6 +426,7 @@ def _evidence_source_on(store, conn, tenant, source_id, source_version, start, e
         FROM memory_journal j JOIN memory_source_versions v ON v.source_id=j.source_id AND v.tenant_id=j.tenant_id
         JOIN memory_sources s ON s.id=j.source_id WHERE j.tenant_id=? AND j.source_id=? AND v.version=?
         AND j.expires_at>? AND (j.redacted=0 OR NOT ?) AND v.deletion_state='active' AND s.deleted_at IS NULL
+        AND NOT EXISTS (SELECT 1 FROM memory_quarantined_sources q WHERE q.tenant_id=j.tenant_id AND q.source_id=j.source_id)
         AND v.version=(SELECT MAX(x.version) FROM memory_source_versions x WHERE x.source_id=j.source_id)""",
         (tenant, source_id, source_version, utcnow_iso(), require_unredacted)).fetchone()
     if row is None:
@@ -326,6 +453,27 @@ def validate_statement_on(store, conn, tenant, source_id, source_version, start,
     if not insight_content_allowed(quote):
         raise ValidationError("evidence: excluded content")
     return event, quote
+
+
+def has_exact_alternative_on(store, conn, tenant, claim_id, excluded_source, cutoff):
+    """A live independent whole owner statement must equal the claim verbatim."""
+    latest = store._newest_claim_version(conn, tenant, claim_id)
+    if not latest or latest['state'] not in {'candidate', 'confirmed'}:
+        return False
+    content, _ = store._decrypt_claim_fields(conn, tenant_id=tenant, claim_id=claim_id, version_row=latest)
+    rows = conn.execute("""SELECT e.* FROM memory_evidence e JOIN memory_journal j
+        ON j.tenant_id=e.tenant_id AND j.source_id=e.source_id
+        JOIN memory_support s ON s.tenant_id=e.tenant_id AND s.claim_id=e.claim_id AND s.source_id=e.source_id
+        WHERE e.tenant_id=? AND e.claim_id=? AND e.claim_version=? AND e.source_id<>? AND j.expires_at>?""",
+        (tenant, claim_id, latest['version'], excluded_source, cutoff)).fetchall()
+    for row in rows:
+        try:
+            _, quote = validate_statement_on(store, conn, tenant, row['source_id'], row['source_version'], row['span_start'], row['span_end'])
+            if quote.encode('utf-8') == content:
+                return True
+        except (NotFoundError, ValidationError):
+            continue
+    return False
 
 
 def remember_from_evidence(actor: Actor, *, source_id: str, source_version: int, start: int, end: int,
@@ -357,7 +505,7 @@ def remember_from_evidence(actor: Actor, *, source_id: str, source_version: int,
     from .reconcile import propose_reconciliations
     proposed = propose_reconciliations(actor, cid, store=store)
     result = {"claim_id": cid, "claim_version_id": vid, "version": 1, "state": "candidate", "reconciliations": proposed}
-    if store.get_memory_mode(actor) == "auto_insight" and not proposed:
+    if actor.platform != "bb" and store.get_memory_mode(actor) == "auto_insight" and not proposed:
         result.update(store.confirm_claim(actor, cid, reliable_source_id=source_id))
     return result
 
@@ -413,12 +561,12 @@ def copy_evidence_on(conn, tenant, claim_id, previous, current):
                     FROM memory_evidence WHERE tenant_id=? AND claim_id=? AND claim_version=?""", (current, tenant, claim_id, previous))
 
 
-def erase_evidence_on(store, conn, tenant, claim_id, now):
+def erase_evidence_on(store, conn, tenant, claim_id, now, *, extra_spans=()):
     """Forget exact spans across retained originals; preserve non-overlapping data."""
     # Legacy claims can have source support without span records. Their content
     # may still have appeared in a generated response, so purge those too.
     erase_derived_sources_on(store, conn, tenant, "")
-    rows = conn.execute("SELECT * FROM memory_evidence WHERE tenant_id=? AND claim_id=?", (tenant, claim_id)).fetchall()
+    rows = conn.execute("SELECT * FROM memory_evidence WHERE tenant_id=? AND claim_id=?", (tenant, claim_id)).fetchall() + list(extra_spans)
     affected_claims = set()
     by_source = {}
     for row in rows:
@@ -442,7 +590,8 @@ def erase_evidence_on(store, conn, tenant, claim_id, now):
                     # Preserve only unchanged correspondence outside the span.
                     # An edit may relocate/rewrite private text elsewhere;
                     # changed regions therefore use a privacy-first fallback.
-                    for tag, a0, a1, b0, b1 in SequenceMatcher(None, old, text, autojunk=False).get_opcodes():
+                    opcodes = ExactSequenceMatcher(None, old, text, autojunk=False).get_opcodes()
+                    for tag, a0, a1, b0, b1 in opcodes:
                         begin, finish = ev["span_start"], ev["span_end"]
                         if tag == "equal":
                             lo, hi = max(a0, begin), min(a1, finish)
@@ -467,6 +616,8 @@ def erase_evidence_on(store, conn, tenant, claim_id, now):
             conn.execute("UPDATE memory_keys SET wrapped_dek=? WHERE tenant_id=? AND entity_kind='source' AND entity_id=? AND version=?", (wrapped, tenant, sid, version["version"]))
             conn.execute("UPDATE memory_source_versions SET snapshot_enc=?,locator_enc=?,metadata_enc=?,content_hash=? WHERE id=?", (snap, loc, meta, content_hash_for(redacted.encode()), version["id"]))
         conn.execute("UPDATE memory_journal SET redacted=1 WHERE tenant_id=? AND source_id=?", (tenant, sid))
+        from .owner_attestation import destroy_owner_attestations_on
+        destroy_owner_attestations_on(store, conn, tenant, sid, now)
         erase_derived_sources_on(store, conn, tenant, sid)
     conn.execute("DELETE FROM memory_evidence WHERE tenant_id=? AND claim_id=?", (tenant, claim_id))
     conn.execute("DELETE FROM memory_relations WHERE tenant_id=? AND (from_claim_id=? OR to_claim_id=?)", (tenant, claim_id, claim_id))
@@ -485,7 +636,8 @@ def prune_journal(actor: Actor, *, store: PersonalMemoryStore, now: str | None =
         tenant = store._ensure_principal_on(conn, actor)
         ids = [r[0] for r in conn.execute("SELECT j.source_id FROM memory_journal j JOIN memory_sources s ON s.id=j.source_id WHERE j.tenant_id=? AND j.expires_at<=? AND s.deleted_at IS NULL", (tenant, cutoff))]
         for sid in ids:
-            store._erase_source_on(conn, tenant_id=tenant, source_id=sid)
+            quarantine_generated_on(store, conn, tenant, sid)
+            store._erase_source_on(conn, tenant_id=tenant, source_id=sid, _cascade_derived=False, _redact_dependents=False, _expiry_cutoff=cutoff)
     if ids:
         store._compact_after_erasure()
     return {"expired": len(ids)}

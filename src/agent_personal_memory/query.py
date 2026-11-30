@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from .lifecycle import ACTIVE_READ_STATES, MemoryState
-from .store import NotFoundError, PersonalMemoryStore, utcnow_iso
+from .store import NotFoundError, PersonalMemoryStore, utcnow_iso, _LEGACY_UNPROVEN_AUTO, _LEGACY_LIVE_ORIGINAL
 from .types import Actor
 from .validation import (
     ValidationError,
@@ -105,6 +105,7 @@ def query_claims(
     include_sources: bool = False,
     limit: object = 50,
     store: PersonalMemoryStore | None = None,
+    _legacy_review: bool = False,
 ) -> list[dict[str, object]]:
     memory = _memory(store)
     pending_error: Exception | None = None
@@ -149,6 +150,31 @@ def query_claims(
                     "AND (v.expires_at IS NULL OR v.expires_at > ?)"
                 )
                 params: list[object] = [tenant_id, now]
+                allowed=getattr(memory._authorization_read_scope,'allowed',None) or ()
+                permitted=' OR '.join('(c.id=? AND v.version=?)' for _ in allowed)
+                sql += " AND (v.state<>'confirmed' OR NOT EXISTS (SELECT 1 FROM memory_claim_authorizations a WHERE a.tenant_id=c.tenant_id AND a.claim_id=c.id)"
+                if permitted:
+                    sql += ' OR '+permitted
+                    for claim,version in sorted(allowed): params.extend((claim,version))
+                sql += ')'
+                if actor.platform == "bb":
+                    # Historical BB auto policy predates owner provenance.
+                    if not _legacy_review:
+                        sql += " AND (v.change_reason IS NULL OR v.change_reason <> ?"
+                        params.append("auto_core_reply_length")
+                        if permitted:
+                            sql += (' OR ((' + permitted + ''') AND EXISTS (SELECT 1 FROM memory_claim_authorizations a
+                                WHERE a.tenant_id=c.tenant_id AND a.claim_id=c.id AND a.claim_version=v.version AND a.active=1)
+                                AND (NOT '''+_LEGACY_UNPROVEN_AUTO+' OR '+_LEGACY_LIVE_ORIGINAL+'))')
+                            for claim,version in sorted(allowed): params.extend((claim,version))
+                        sql += ')'
+                        sql += ' AND (NOT ' + _LEGACY_UNPROVEN_AUTO
+                        if permitted:
+                            sql += (' OR ((' + permitted + ''') AND EXISTS (SELECT 1 FROM memory_claim_authorizations a
+                                WHERE a.tenant_id=c.tenant_id AND a.claim_id=c.id AND a.claim_version=v.version AND a.active=1)
+                                AND '''+_LEGACY_LIVE_ORIGINAL+')')
+                            for claim,version in sorted(allowed): params.extend((claim,version))
+                        sql += ')'
                 if state_filter is None:
                     active = sorted(
                         item.value for item in ACTIVE_READ_STATES
@@ -176,6 +202,10 @@ def query_claims(
                 results: list[dict[str, object]] = []
                 for row in fetched:
                     item = _claim_metadata(row)
+                    unavailable = bool(_legacy_review and memory._legacy_unproven_auto_on(conn,tenant_id,row['claim_id'],row['version'])
+                        and not memory._legacy_original_available_on(conn,tenant_id,row['claim_id'],row['version']))
+                    if unavailable:
+                        item['original_unavailable'] = True
                     if include_sources:
                         source = conn.execute(
                             "SELECT s.id AS source_id, s.source_kind FROM memory_support m "
@@ -190,7 +220,7 @@ def query_claims(
                         if source is not None:
                             item["source_id"] = str(source["source_id"])
                             item["source_kind"] = str(source["source_kind"])
-                    if include_content:
+                    if include_content and not unavailable:
                         content, explanation = memory._decrypt_claim_fields(
                             conn,
                             tenant_id=tenant_id,
@@ -249,6 +279,7 @@ def query_sources(
                     "JOIN memory_source_versions v "
                     "ON v.source_id = s.id AND v.tenant_id = s.tenant_id "
                     "WHERE s.tenant_id = ? AND s.deleted_at IS NULL "
+                    "AND NOT EXISTS (SELECT 1 FROM memory_quarantined_sources q WHERE q.tenant_id=s.tenant_id AND q.source_id=s.id) "
                     "AND v.deletion_state = 'active' AND v.version = ("
                     "SELECT MAX(v2.version) FROM memory_source_versions v2 "
                     "WHERE v2.source_id = s.id AND v2.deletion_state = 'active'"
@@ -291,6 +322,7 @@ def get_authorized_claim(
     *,
     include_content: bool = False,
     store: PersonalMemoryStore | None = None,
+    _legacy_review: bool = False,
 ) -> dict[str, object]:
     memory = _memory(store)
     pending_error: Exception | None = None
@@ -304,9 +336,14 @@ def get_authorized_claim(
             if row is not None and row["deleted_at"] is None:
                 newest = memory._newest_claim_version(conn, tenant_id, str(row["id"]))
         now = utcnow_iso()
+        legacy_reviewable = bool(_legacy_review and newest is not None
+            and memory._claim_authorization_visible_on(conn,tenant_id,claim_id,newest['version'])
+            and memory._legacy_unproven_auto_on(conn,tenant_id,claim_id,newest['version'])
+            and not memory._claim_current_visible_on(conn,tenant_id,claim_id,newest['version']))
         if (
             row is None
             or newest is None
+            or (newest is not None and not legacy_reviewable and not memory._claim_current_visible_on(conn,tenant_id,claim_id,newest['version']))
             or str(newest["state"]) == MemoryState.DELETED
             or str(newest["sensitivity"]) == "restricted"
             or (
@@ -338,7 +375,13 @@ def get_authorized_claim(
                     "created_at": newest["created_at"],
                 }
             )
-            if include_content:
+            if legacy_reviewable:
+                result['state'] = MemoryState.CANDIDATE.value
+                result['legacy_unverified'] = True
+            unavailable = bool(legacy_reviewable and not memory._legacy_original_available_on(conn,tenant_id,claim_id,newest['version']))
+            if unavailable:
+                result['original_unavailable'] = True
+            if include_content and not unavailable:
                 content, explanation = memory._decrypt_claim_fields(
                     conn,
                     tenant_id=tenant_id,

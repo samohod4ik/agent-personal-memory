@@ -7,6 +7,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+import agent_personal_memory as apm
 
 from agent_personal_memory.export import explain_claim, export_owner_data
 from agent_personal_memory.lifecycle import MemoryState
@@ -85,6 +86,32 @@ class PersonalMemoryOwnershipExportTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
+
+    def test_markdown_periods_refresh_after_original_replacement(self) -> None:
+        policy = apm.CapturePolicy(True, 3650)
+        def record(text):
+            return apm.record_turn(ALICE, event_id='export-original', text=text,
+                occurred_at='2026-10-01T10:00:00Z', policy=policy, store=self.store)
+        first = record('I prefer tea.')
+        apm.remember_from_evidence(ALICE, source_id=first['source_id'], source_version=first['version'],
+            start=0, end=len('I prefer tea.'), store=self.store)
+        for _ in range(20):
+            pending = apm.pending_periods(ALICE, store=self.store, limit=8)
+            if not pending: break
+            for period in pending: apm.consolidate_period(ALICE, store=self.store, **period)
+        self.assertIn('I prefer tea.', apm.export_markdown(ALICE, store=self.store))
+        second = record('I prefer coffee.')
+        apm.remember_from_evidence(ALICE, source_id=second['source_id'], source_version=second['version'],
+            start=0, end=len('I prefer coffee.'), store=self.store)
+        for _ in range(20):
+            pending = apm.pending_periods(ALICE, store=self.store, limit=8)
+            if not pending: break
+            for period in pending: apm.consolidate_period(ALICE, store=self.store, **period)
+        exported = apm.export_markdown(ALICE, store=self.store)
+        self.assertIn('I prefer coffee.', exported)
+        self.assertNotIn('I prefer tea.', exported)
+        for period in ('day', 'week', 'month', 'year'):
+            self.assertIn(f'### {period} ', exported)
 
     def _register(self, actor: Actor, **overrides: object) -> dict[str, object]:
         return self.store.register_source(actor, **overrides)
