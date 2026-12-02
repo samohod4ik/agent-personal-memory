@@ -55,6 +55,12 @@ class DreamingTests(unittest.TestCase):
                 "usage": {"input_tokens": 1, "output_tokens": 1}}
         return adapter
 
+    def assert_review_dropped(self, result):
+        self.assertEqual(result["status"], "completed")
+        projection = result["projection"]
+        self.assertEqual(projection["coverage"]["reviews_dropped"], 1)
+        self.assertFalse(any(r["state"] == "candidate" for r in projection["reviews"]))
+
     def test_false_done_does_not_override_failed_tool(self):
         failure = self.receipt()
         reply = self.turn("Done, production is updated.", "done", role="assistant", origin="derived",
@@ -81,7 +87,7 @@ class DreamingTests(unittest.TestCase):
         self.turn("Check the actual installed version.", "followup")
         review = dict(kind="assessment", environment=ENV, verdict="supported",
             summary="Deployment completed.", evidence=[self.ref(result)])
-        self.assertEqual(self.run_period(self.provider(review))["status"], "pending")
+        self.assert_review_dropped(self.run_period(self.provider(review)))
 
     def test_conflicting_observations_stay_explicit(self):
         self.receipt("observed-yes", "observed", "succeeded")
@@ -106,7 +112,7 @@ class DreamingTests(unittest.TestCase):
         failure = self.receipt()
         review = dict(kind="assessment", environment=ENV, verdict="contradicted",
             summary="password is very-private", evidence=[self.ref(failure)])
-        self.assertEqual(self.run_period(self.provider(review))["status"], "pending")
+        self.assert_review_dropped(self.run_period(self.provider(review)))
 
     def test_numeric_source_uuid_is_not_misclassified_as_a_secret(self):
         from agent_personal_memory.dreaming import validate_reviews
@@ -201,11 +207,11 @@ class DreamingTests(unittest.TestCase):
     def test_lesson_requires_observed_success_and_matching_scope(self):
         failure = self.receipt()
         success = self.receipt("result-ok", "result", "succeeded")
-        self.assertEqual(self.run_period(self.provider(self.lesson(failure, success)))["status"], "pending")
+        self.assert_review_dropped(self.run_period(self.provider(self.lesson(failure, success))))
         self.receipt("new", "observed", "succeeded", environment={**ENV, "host": "other"})
         foreign = apm.query_journal(ACTOR, store=self.store, include_text=True)["items"]
         foreign = next(e for e in foreign if e.get("action_receipt") and e["action_receipt"]["environment"]["host"] == "other")
-        self.assertEqual(self.run_period(self.provider(self.lesson(failure, foreign)))["status"], "pending")
+        self.assert_review_dropped(self.run_period(self.provider(self.lesson(failure, foreign))))
 
     def test_forget_during_review_cannot_publish_or_replay(self):
         failure = self.receipt()
@@ -234,7 +240,7 @@ class DreamingTests(unittest.TestCase):
             tool["action_receipt"]["phase"] = "observed"
             return self.provider(dict(kind="assessment", environment=ENV, verdict="supported",
                 summary="Done.", evidence=[self.ref(result)]))(request)
-        self.assertEqual(self.run_period(adapter)["status"], "pending")
+        self.assert_review_dropped(self.run_period(adapter))
 
     def test_parent_edit_invalidates_existing_reviews(self):
         self.receipt()

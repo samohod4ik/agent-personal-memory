@@ -380,7 +380,7 @@ class LayeredMemoryTests(unittest.TestCase):
         self.event("A late event.", "late", occurred_at="2026-09-01T12:00:00Z")
         self.assertLess(len(c.valid_projections(ALICE, store=self.store)), len(projections))
 
-    def test_adapter_cache_usage_and_no_repeat_failed_charge(self):
+    def test_adapter_caches_success_and_retries_after_failure(self):
         self.fact()
         calls = []
         def adapter(request):
@@ -396,8 +396,8 @@ class LayeredMemoryTests(unittest.TestCase):
             calls.append(request)
             raise TimeoutError("private error must not persist")
         self.assertEqual(self.run_period(adapter=failure)["status"], "pending")
-        self.assertEqual(self.run_period(adapter=failure)["reason"], "uncertain_provider_outcome")
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(self.run_period(adapter=failure)["reason"], "TimeoutError")
+        self.assertEqual(len(calls), 3)
 
     def test_lost_lease_never_admits_a_second_paid_call(self):
         self.fact()
@@ -427,9 +427,10 @@ class LayeredMemoryTests(unittest.TestCase):
         def extractor(request):
             calls.append(request)
             source = request["events"][0]
-            return {"selected_claim_ids": [], "proposals": [{"source_id": source["source_id"], "source_version": source["version"], "start": 0, "end": len(source["text"]), "claim_kind": "decision"}], "usage": {"input_tokens": 10, "output_tokens": 10}}
+            return {"selected_claim_ids": [], "proposals": [{"source_id": source["source_id"], "source_version": source["version"], "start": 0, "end": len(source["text"]), "claim_kind": "decision"}], "reviews": [{"kind": "invalid"}], "usage": {"input_tokens": 10, "output_tokens": 10}}
         result = self.run_period(adapter=extractor)
         self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["projection"]["coverage"]["reviews_dropped"], 1)
         self.assertEqual(result["projection"]["candidates"][0]["state"], "candidate")
         self.assertEqual(apm.build_core(ALICE, store=self.store)["text"], "")
         self.assertEqual(self.run_period(adapter=extractor)["status"], "cached")
@@ -445,8 +446,8 @@ class LayeredMemoryTests(unittest.TestCase):
         self.assertEqual(self.run_period(adapter=adapter, budget=apm.ConsolidationBudget(max_input_tokens=1))["status"], "budget_exhausted")
         self.assertFalse(called)
         self.assertEqual(self.run_period(adapter=adapter)["status"], "pending")
-        self.assertEqual(self.run_period(adapter=adapter)["reason"], "uncertain_provider_outcome")
-        self.assertEqual(len(called), 1)
+        self.assertEqual(self.run_period(adapter=adapter)["reason"], "ValidationError")
+        self.assertEqual(len(called), 2)
         self.event("I prefer coffee.")
         def stale(request):
             self.event("I prefer water.")

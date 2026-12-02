@@ -75,8 +75,8 @@ class ConsolidationRecoveryTests(unittest.TestCase):
         self.assertEqual(recovered["projection"]["method"], "extractive")
         self.assertEqual(recovered["usage"]["calls"], 0)
         self.assertEqual(recovered["model_attempt"]["status"], "uncertain")
-        self.assertEqual(self.consolidate(adapter=self.judge, upgrade_extractive=True)["status"], "cached")
-        self.assertEqual(self.calls, 1)
+        self.assertEqual(self.consolidate(adapter=self.judge, upgrade_extractive=True)["status"], "completed")
+        self.assertEqual(self.calls, 2)
         self.assertEqual(len(valid_projections(self.actor, store=self.store)), 1)
 
     def test_extractive_projection_is_explicitly_eligible_for_first_judgment(self):
@@ -114,15 +114,15 @@ class ConsolidationRecoveryTests(unittest.TestCase):
         self.assertEqual(self.consolidate(adapter=self.judge)["status"], "completed")
         self.assertEqual(self.calls, 1)
 
-    def test_validation_failure_has_a_safe_stage_and_does_not_authorize_retry(self):
+    def test_validation_failure_has_a_safe_stage_and_allows_retry(self):
         self.event("2025-12-31T10:00:00Z")
         def invalid(_):
             self.calls += 1
             return {"selected_claim_ids": [["invalid type"]], "usage": {"input_tokens": 1, "output_tokens": 1}}
         result = self.consolidate(adapter=invalid)
         self.assertEqual(result["model_attempt"], {"status": "rejected", "validation_stage": "selected_claim_ids"})
-        self.assertEqual(self.consolidate(adapter=self.judge)["reason"], "uncertain_provider_outcome")
-        self.assertEqual(self.calls, 1)
+        self.assertEqual(self.consolidate(adapter=self.judge)["status"], "completed")
+        self.assertEqual(self.calls, 2)
 
     def test_recovering_a_failed_upgrade_refreshes_the_projection_receipt(self):
         self.event("2025-12-31T10:00:00Z")
@@ -133,12 +133,12 @@ class ConsolidationRecoveryTests(unittest.TestCase):
         self.consolidate(adapter=timeout, upgrade_extractive=True)
         self.assertIn({"period": "day", "start": "2025-12-31"}, apm.pending_periods(
             self.actor, store=self.store, limit=1, include_extractive=True))
-        self.assertEqual(self.consolidate(adapter=self.judge, upgrade_extractive=True)["reason"],
-                         "uncertain_provider_outcome")
         refreshed = self.consolidate(recover_extractive=True)
         self.assertEqual(refreshed["projection"]["model_attempt"]["status"], "uncertain")
-        self.assertNotIn({"period": "day", "start": "2025-12-31"}, apm.pending_periods(
+        self.assertIn({"period": "day", "start": "2025-12-31"}, apm.pending_periods(
             self.actor, store=self.store, include_extractive=True))
-        again = self.consolidate(recover_extractive=True)
+        upgraded = self.consolidate(adapter=self.judge, upgrade_extractive=True)
+        self.assertEqual(upgraded["projection"]["method"], "judged")
+        again = self.consolidate(adapter=self.judge)
         self.assertEqual(again["status"], "cached")
-        self.assertEqual(self.calls, 1)
+        self.assertEqual(self.calls, 2)
