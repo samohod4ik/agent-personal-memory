@@ -43,8 +43,8 @@ class ConsolidationBudget:
             value = getattr(self, name)
             if type(value) is not int or value < 0:
                 raise ValidationError("budget: nonnegative integer limits required")
-        if not isinstance(self.max_seconds, (int, float)) or isinstance(self.max_seconds, bool) or not 0 < self.max_seconds <= 3600:
-            raise ValidationError("budget: max_seconds 0..3600 required")
+        if not isinstance(self.max_seconds, (int, float)) or isinstance(self.max_seconds, bool) or not 0 < self.max_seconds <= 7260:
+            raise ValidationError("budget: max_seconds 0..7260 required")
 
 
 def bounds(period, start, timezone):
@@ -151,8 +151,6 @@ def _review_events_on(store, conn, tenant, rows, *, adapter, budget, deadline):
 
 
 def _can_review_extractive(projection):
-    if (projection.get("model_attempt") or {}).get("status") == "uncertain":
-        return False
     method = projection.get("method")
     return method == "extractive" or (method is None and not projection.get("usage", {}).get("calls"))
 
@@ -194,11 +192,12 @@ def consolidate_period(actor: Actor, *, period: str, start: str, timezone: str =
             return {"status": "pending", "reason": "in_progress"}
         if recover_extractive and not prior_admitted:
             return {"status": "pending", "reason": "recovery_input_changed"}
-        # A stale lease after a paid call is an uncertain outcome; explicit host
-        # retry requires a changed input. Never automatically charge it twice.
-        if prior_admitted and not recover_extractive:
+        # Only extractive recovery inherits past usage. A fresh judge call
+        # gets a fresh admission once the preceding lease has ended.
+        if prior_admitted and adapter is None and not recover_extractive:
             return {"status": "pending", "reason": "uncertain_provider_outcome"}
-        previous_usage = {k: prior[k] if prior_admitted else 0 for k in ("calls", "input_tokens", "output_tokens")}
+        previous_usage = {k: prior[k] if recover_extractive else 0
+                          for k in ("calls", "input_tokens", "output_tokens")}
         data["events"], review_coverage = _review_events_on(store, conn, tenant, data["_rows"],
             adapter=adapter, budget=budget, deadline=beginning + budget.max_seconds)
         data["coverage"].update(review_coverage)
@@ -250,7 +249,18 @@ def consolidate_period(actor: Actor, *, period: str, start: str, timezone: str =
                 ids = response.get("selected_claim_ids", [])
                 proposals = response.get("proposals", [])
                 validation_stage = "reviews"
-                reviews = validate_reviews(response.get("reviews", []), data["events"])
+                raw_reviews = response.get("reviews", [])
+                dropped = 0
+                if isinstance(raw_reviews, list):
+                    dropped = max(0, len(raw_reviews) - 10)
+                    for review in raw_reviews[:10]:
+                        try:
+                            reviews.extend(validate_reviews([review], data["events"]))
+                        except (ValidationError, TypeError, KeyError):
+                            dropped += 1
+                else:
+                    dropped = 1
+                data["coverage"]["reviews_dropped"] = dropped
                 validation_stage = "proposals"
                 if not isinstance(proposals, list) or len(proposals) > 20:
                     raise ValidationError("adapter: at most 20 proposals")
